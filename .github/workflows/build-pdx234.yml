@@ -2,8 +2,9 @@ name: Build pdx234 LOS24 Kernel (ReSukiSU + SUSFS)
 
 on:
   schedule:
-    # LineageOS builds pdx234 every Sunday night UTC; check every Monday & Thursday 08:00 UTC (16:00 CST)
-    - cron: '0 8 * * 1,4'
+    # LineageOS builds pdx234 every Sunday ~02:10 UTC (10:10 CST).
+    # Check Sunday & Wednesday 12:00 UTC (20:00 CST).
+    - cron: '0 12 * * 0,3'
   workflow_dispatch:
     inputs:
       ksu_variant:
@@ -20,7 +21,7 @@ on:
         default: true
         type: boolean
       enable_kpm:
-        description: 'Enable KPM (Kernel Patch Module)'
+        description: 'Enable KPM (Kernel Patch Module — keep false for pdx234 stability)'
         required: true
         default: false
         type: boolean
@@ -30,7 +31,7 @@ on:
         default: true
         type: boolean
       release_version:
-        description: 'Release Version Tag Suffix (use "auto" for <los_date>-<short_sha>)'
+        description: 'Release Version Tag Suffix ("auto" = <los_date>-<short_sha>)'
         required: true
         default: 'auto'
         type: string
@@ -39,20 +40,32 @@ on:
         required: false
         default: 'auto'
         type: string
+      force_build:
+        description: 'Force rebuild even if an identical release already exists (uncheck to test dedup)'
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
   group: build-pdx234-los24
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 env:
   AOSP_TOOLCHAIN_BRANCH: android16
   AOSP_CLANG_VERSION: r547379
   KERNEL_BRANCH: lineage-24.0
-  KERNEL_LOCALVERSION: los24-resukisu
   ANDROID_VERSION: android13
   KERNEL_VERSION: '5.15'
-  SUSFS_RESUKISU_PIN: e4bd49f708108cc829fe7ca079312ea8fefa89f8
   RESUKISU_PIN: a13d71f699093f0c1da7ba442881eccaa8e4321a
+  SUSFS_RESUKISU_PIN: e4bd49f708108cc829fe7ca079312ea8fefa89f8
+  BBG_PIN: 48d9fdea643bcb41d204541400e9d8656b97a54f
+  SUKISU_PATCH_PIN: 4ee085a39e3c95e44c9cac7af040e83bf926e6fa
+  ZZH_PATCHES_PIN: 52c4d42183420bac8516d4a5880ed23de7696f81
+  ANYKERNEL3_PIN: e1e9dce98430c5c6f231f7094a8c7f4ecaf50948
 
 jobs:
   check:
@@ -62,11 +75,15 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       should_build: ${{ steps.resolve.outputs.should_build }}
+      is_canonical: ${{ steps.resolve.outputs.is_canonical }}
       kernel_commit: ${{ steps.resolve.outputs.kernel_commit }}
       kernel_short: ${{ steps.resolve.outputs.kernel_short }}
       los_date: ${{ steps.resolve.outputs.los_date }}
+      boot_img_url: ${{ steps.resolve.outputs.boot_img_url }}
+      boot_img_sha256: ${{ steps.resolve.outputs.boot_img_sha256 }}
       boot_os_raw: ${{ steps.resolve.outputs.boot_os_raw }}
       boot_os_label: ${{ steps.resolve.outputs.boot_os_label }}
+      ikconfig_sha16: ${{ steps.resolve.outputs.ikconfig_sha16 }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       ksu_variant: ${{ steps.resolve.outputs.ksu_variant }}
       build_slug: ${{ steps.resolve.outputs.build_slug }}
@@ -74,7 +91,7 @@ jobs:
       enable_kpm: ${{ steps.resolve.outputs.enable_kpm }}
       enable_zram: ${{ steps.resolve.outputs.enable_zram }}
     steps:
-      - name: Resolve latest LOS 24.0 pdx234 kernel commit & boot header
+      - name: Resolve latest LOS 24.0 pdx234 kernel commit, boot header & IKCONFIG
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
@@ -85,119 +102,236 @@ jobs:
           IN_ENABLE_ZRAM: ${{ github.event.inputs.enable_zram }}
           IN_RELEASE_VERSION: ${{ github.event.inputs.release_version }}
           IN_KERNEL_REF: ${{ github.event.inputs.kernel_ref }}
+          IN_FORCE_BUILD: ${{ github.event.inputs.force_build }}
           REPO_NAME: ${{ github.repository }}
         run: |
           python3 - << 'PYEOF'
-          import json, os, struct, subprocess, urllib.request, xml.etree.ElementTree as ET
+          import gzip, hashlib, json, os, re, struct, subprocess, sys, time, urllib.request, xml.etree.ElementTree as ET
 
-          def fetch_bytes(url, headers=None, timeout=25):
-              hdrs = {"User-Agent": "pdx234-kernel-builder/1.0"}
+          def fetch_bytes(url, headers=None, timeout=30, retries=3):
+              hdrs = {"User-Agent": "pdx234-kernel-builder/2.1"}
               if headers:
                   hdrs.update(headers)
-              req = urllib.request.Request(url, headers=hdrs)
-              with urllib.request.urlopen(req, timeout=timeout) as r:
-                  return r.read()
+              last_err = None
+              for attempt in range(1, retries + 1):
+                  try:
+                      req = urllib.request.Request(url, headers=hdrs)
+                      with urllib.request.urlopen(req, timeout=timeout) as r:
+                          return r.read()
+                  except Exception as e:
+                      last_err = e
+                      if attempt < retries:
+                          time.sleep(attempt * 3)
+              raise last_err
+
+          def gh_api_retry(endpoint, jq=None, retries=3):
+              cmd = ["gh", "api", endpoint]
+              if jq:
+                  cmd += ["--jq", jq]
+              last_err = None
+              for attempt in range(1, retries + 1):
+                  try:
+                      return subprocess.check_output(cmd, text=True).strip()
+                  except Exception as e:
+                      last_err = e
+                      if attempt < retries:
+                          time.sleep(attempt * 3)
+              raise last_err
 
           event_name = os.environ.get("EVENT_NAME", "workflow_dispatch")
           ksu_variant = os.environ.get("IN_KSU_VARIANT") or "ReSukiSU"
+          if ksu_variant not in ("ReSukiSU", "SukiSU"):
+              print(f"ERROR: Unsupported ksu_variant: {ksu_variant}", file=sys.stderr)
+              sys.exit(1)
           build_slug = "resukisu" if ksu_variant == "ReSukiSU" else "sukisu"
           enable_susfs = (os.environ.get("IN_ENABLE_SUSFS") or "true").lower()
           enable_kpm = (os.environ.get("IN_ENABLE_KPM") or "false").lower()
           enable_zram = (os.environ.get("IN_ENABLE_ZRAM") or "true").lower()
           in_rel = (os.environ.get("IN_RELEASE_VERSION") or "auto").strip()
           in_kref = (os.environ.get("IN_KERNEL_REF") or "auto").strip()
+          force_build_raw = (os.environ.get("IN_FORCE_BUILD") or "").strip().lower()
+          force_build = (force_build_raw == "true") if force_build_raw else (event_name != "schedule")
 
-          # 1. Query official LineageOS API for latest pdx234 24.0 build
-          los_date = "latest"
-          kernel_commit = ""
-          boot_os_raw = (17 << 25) | (0 << 18) | (0 << 11) | ((2026 - 2000) << 4) | 12
-          boot_os_label = "Android 17.0.0 / 2026-12"
+          # Validate user-supplied strings strictly (prevents tag/shell/output injection)
+          if in_rel.lower() != "auto" and not re.fullmatch(r"[A-Za-z0-9._-]+", in_rel):
+              print(f"ERROR: Invalid release_version '{in_rel}' (allowed: [A-Za-z0-9._-]+)", file=sys.stderr)
+              sys.exit(1)
+          if in_kref.lower() != "auto" and not re.fullmatch(r"[A-Za-z0-9._/-]+", in_kref):
+              print(f"ERROR: Invalid kernel_ref '{in_kref}' (allowed: [A-Za-z0-9._/-]+)", file=sys.stderr)
+              sys.exit(1)
 
-          try:
-              builds = json.loads(fetch_bytes("https://download.lineageos.org/api/v2/devices/pdx234/builds").decode("utf-8"))
-              los24 = [b for b in builds if str(b.get("version", "")).startswith("24.")]
-              latest = los24[0] if los24 else builds[0]
-              los_date = str(latest.get("date", "")).replace("-", "") or "latest"
-              files = {f["filename"]: f["url"] for f in latest.get("files", [])}
+          # 1. Query official LineageOS API for latest pdx234 24.x build (explicitly sorted by datetime)
+          builds = json.loads(fetch_bytes("https://download.lineageos.org/api/v2/devices/pdx234/builds").decode("utf-8"))
+          los24 = [b for b in builds if str(b.get("version", "")).startswith("24.")]
+          if not los24:
+              print("ERROR: No LineageOS 24.x builds found in API response!", file=sys.stderr)
+              sys.exit(1)
+          latest = max(los24, key=lambda b: int(b.get("datetime", 0)))
+          los_date = str(latest.get("date", "")).replace("-", "")
+          if not re.fullmatch(r"[0-9]{8}", los_date):
+              print(f"ERROR: Unexpected LOS build date '{los_date}'", file=sys.stderr)
+              sys.exit(1)
+          files_by_name = {f["filename"]: f for f in latest.get("files", [])}
 
-              if "build-manifest.xml" in files:
-                  xml_raw = fetch_bytes(files["build-manifest.xml"]).decode("utf-8", errors="replace")
-                  root = ET.fromstring(xml_raw)
-                  for p in root.findall("project"):
-                      if p.attrib.get("name") == "LineageOS/android_kernel_sony_sm8550":
-                          kernel_commit = p.attrib.get("revision", "").strip()
-                          break
+          manifest_commit = ""
+          if "build-manifest.xml" in files_by_name:
+              xml_raw = fetch_bytes(files_by_name["build-manifest.xml"]["url"]).decode("utf-8", errors="replace")
+              root = ET.fromstring(xml_raw)
+              for p in root.findall("project"):
+                  if p.attrib.get("name") == "LineageOS/android_kernel_sony_sm8550":
+                      manifest_commit = p.attrib.get("revision", "").strip().lower()
+                      break
 
-              if "boot.img" in files:
-                  hdr = fetch_bytes(files["boot.img"], headers={"Range": "bytes=0-63"})
-                  if len(hdr) >= 44 and hdr[:8] == b"ANDROID!":
-                      _, _, _, os_ver, _ = struct.unpack_from("<8sIIII", hdr, 0)
-                      a = (os_ver >> 25) & 0x7f
-                      b = (os_ver >> 18) & 0x7f
-                      c = (os_ver >> 11) & 0x7f
-                      y = ((os_ver >> 4) & 0x7f) + 2000
-                      m = os_ver & 0x0f
-                      boot_os_raw = os_ver
-                      boot_os_label = f"Android {a}.{b}.{c} / {y}-{m:02d}"
-          except Exception as e:
-              print(f"Warning: LineageOS API query fallback ({e})")
-
-          if in_kref and in_kref.lower() != "auto":
-              kernel_commit = in_kref
-
-          if not kernel_commit:
-              # Fallback to lineage-24.0 HEAD via git ls-remote
-              out = subprocess.check_output(
-                  ["git", "ls-remote", "https://github.com/LineageOS/android_kernel_sony_sm8550.git", "refs/heads/lineage-24.0"],
-                  text=True,
-              ).strip()
-              kernel_commit = out.split()[0]
-
-          kernel_short = kernel_commit[:8]
-          if in_rel and in_rel.lower() != "auto":
-              release_tag = f"los24-pdx234-{in_rel}"
+          # Resolve canonical 40-char kernel commit SHA
+          if in_kref.lower() == "auto":
+              if not re.fullmatch(r"[0-9a-f]{40}", manifest_commit):
+                  print(f"ERROR: Could not extract valid 40-char kernel commit from build-manifest.xml (got '{manifest_commit}')", file=sys.stderr)
+                  sys.exit(1)
+              kernel_commit = manifest_commit
           else:
-              release_tag = f"los24-pdx234-{los_date}-{kernel_short}"
+              kernel_commit = gh_api_retry(f"repos/LineageOS/android_kernel_sony_sm8550/commits/{in_kref}", jq=".sha").lower()
+              if not re.fullmatch(r"[0-9a-f]{40}", kernel_commit):
+                  print(f"ERROR: Could not resolve kernel_ref '{in_kref}' to a 40-char SHA (got '{kernel_commit}')", file=sys.stderr)
+                  sys.exit(1)
+              if manifest_commit and kernel_commit != manifest_commit:
+                  print(f"WARNING: Manual kernel_ref ({kernel_commit[:12]}) differs from latest official LOS {los_date} manifest ({manifest_commit[:12]})!")
 
-          # 2. On scheduled runs, skip build if we already released this exact kernel commit + boot header
-          should_build = "true"
-          if event_name == "schedule":
+          # 2. Download & verify official boot.img header + IKCONFIG hash
+          if "boot.img" not in files_by_name:
+              print("ERROR: Official boot.img entry missing from LineageOS API!", file=sys.stderr)
+              sys.exit(1)
+          boot_img_url = files_by_name["boot.img"]["url"]
+          boot_img_sha256 = files_by_name["boot.img"].get("sha256", "").strip().lower()
+          boot_raw = fetch_bytes(boot_img_url, timeout=90, retries=3)
+          if boot_img_sha256:
+              actual_boot_sha = hashlib.sha256(boot_raw).hexdigest().lower()
+              if actual_boot_sha != boot_img_sha256:
+                  print(f"ERROR: Official boot.img SHA256 mismatch: {actual_boot_sha} != {boot_img_sha256}", file=sys.stderr)
+                  sys.exit(1)
+
+          if len(boot_raw) < 1584 or boot_raw[:8] != b"ANDROID!":
+              print("ERROR: Official boot.img missing ANDROID! magic!", file=sys.stderr)
+              sys.exit(1)
+          _, _, ramdisk_size, os_ver, hdr_size = struct.unpack_from("<8sIIII", boot_raw, 0)
+          hdr_ver, = struct.unpack_from("<I", boot_raw, 40)
+          cmdline_bytes = boot_raw[44:1580].rstrip(b"\x00")
+          if hdr_ver != 4 or hdr_size != 1584 or ramdisk_size != 0 or cmdline_bytes != b"":
+              print(
+                  f"ERROR: Official boot.img header layout changed! ver={hdr_ver} size={hdr_size} "
+                  f"ramdisk_size={ramdisk_size} cmdline_len={len(cmdline_bytes)}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          a = (os_ver >> 25) & 0x7f
+          b = (os_ver >> 18) & 0x7f
+          c = (os_ver >> 11) & 0x7f
+          y = ((os_ver >> 4) & 0x7f) + 2000
+          m = os_ver & 0x0f
+          boot_os_raw = os_ver
+          boot_os_label = f"Android {a}.{b}.{c} / {y}-{m:02d}"
+
+          ikconfig_sha16 = "repo-fallback"
+          marker = b"IKCFG_ST\x1f\x8b\x08"
+          idx = boot_raw.find(marker)
+          end = boot_raw.find(b"IKCFG_ED", idx) if idx != -1 else -1
+          if idx != -1 and end != -1:
               try:
-                  repo = os.environ["REPO_NAME"]
-                  rel_json = subprocess.check_output(
-                      ["gh", "api", f"repos/{repo}/releases?per_page=20"],
-                      text=True,
-                  )
-                  releases = json.loads(rel_json)
-                  marker_commit = kernel_commit
-                  marker_os = f"0x{boot_os_raw:08x}"
-                  for r in releases:
-                      body = r.get("body") or ""
-                      tag = r.get("tag_name") or ""
-                      if marker_commit in body and (marker_os in body or boot_os_label in body):
-                          print(f"Already built commit {kernel_commit} ({boot_os_label}) in release {tag}; skipping scheduled build.")
-                          should_build = "false"
-                          break
+                  cfg_bytes = gzip.decompress(boot_raw[idx + 8:end])
+                  norm_lines = [l for l in cfg_bytes.decode("utf-8", errors="replace").splitlines() if not l.startswith("# Linux/")]
+                  ikconfig_sha16 = hashlib.sha256("\n".join(norm_lines).encode("utf-8")).hexdigest()[:16]
               except Exception as e:
-                  print(f"Warning: could not check existing releases ({e}); proceeding with build.")
+                  print(f"WARNING: Could not decompress IKCONFIG in check job: {e}")
 
-          print(f"Event={event_name} | ShouldBuild={should_build} | LOS={los_date} | Kernel={kernel_commit} | Header={boot_os_label} (0x{boot_os_raw:08x}) | Tag={release_tag}")
+          # 3. Compute canonical status & collision-safe release tag
+          is_canonical = (
+              ksu_variant == "ReSukiSU"
+              and enable_susfs == "true"
+              and enable_kpm == "false"
+              and enable_zram == "true"
+              and in_kref.lower() == "auto"
+              and in_rel.lower() == "auto"
+          )
+          kernel_short = kernel_commit[:8]
+          if in_rel.lower() != "auto":
+              release_tag = f"los24-pdx234-{in_rel}"
+          elif is_canonical:
+              release_tag = f"los24-pdx234-{los_date}-{kernel_short}"
+          else:
+              parts = [f"los24-pdx234-{los_date}-{kernel_short}", build_slug]
+              if enable_susfs != "true":
+                  parts.append("nosusfs")
+              if enable_kpm == "true":
+                  parts.append("kpm")
+              if enable_zram != "true":
+                  parts.append("nozram")
+              release_tag = "-".join(parts)
 
+          # 4. Deduplication check: require matching commit + boot header + IKCONFIG + variant + pins + complete assets
+          should_build = "true"
+          if not force_build:
+              repo = os.environ["REPO_NAME"]
+              releases = json.loads(gh_api_retry(f"repos/{repo}/releases?per_page=30"))
+              marker_commit = f"commit `{kernel_commit}`"
+              marker_os = f"`0x{boot_os_raw:08x}`"
+              marker_variant = f"Variant: {ksu_variant} | SUSFS: {enable_susfs} | KPM: {enable_kpm} | ZRAM/LZ4KD: {enable_zram}"
+              marker_ik = f"IKCONFIG: `{ikconfig_sha16}`"
+              ksu_pin_short = os.environ["RESUKISU_PIN"][:8] if ksu_variant == "ReSukiSU" else "builtin"
+              susfs_pin_short = os.environ["SUSFS_RESUKISU_PIN"][:8] if (ksu_variant == "ReSukiSU" and enable_susfs == "true") else ("latest" if enable_susfs == "true" else "disabled")
+              clang_ver = os.environ["AOSP_CLANG_VERSION"]
+              marker_pins = f"Pins: KSU={ksu_pin_short} | SUSFS={susfs_pin_short} | Clang={clang_ver}"
+              for r in releases:
+                  if r.get("draft"):
+                      continue
+                  body = r.get("body") or ""
+                  tag = r.get("tag_name") or ""
+                  asset_names = [a.get("name", "") for a in r.get("assets", [])]
+                  has_assets = (
+                      any(n.startswith("boot-pdx234-") and n.endswith(".img") for n in asset_names)
+                      and any(n.startswith("AnyKernel3-pdx234-") and n.endswith(".zip") for n in asset_names)
+                      and "SHA256SUMS.txt" in asset_names
+                  )
+                  if (
+                      has_assets
+                      and marker_commit in body
+                      and marker_os in body
+                      and marker_variant in body
+                      and marker_ik in body
+                      and marker_pins in body
+                  ):
+                      print(f"SKIP: Complete matching release '{tag}' already exists ({kernel_short} / {boot_os_label} / IKCONFIG={ikconfig_sha16} / {marker_pins}).")
+                      should_build = "false"
+                      break
+
+          print(
+              f"Event={event_name} | Force={force_build} | Canonical={is_canonical} | ShouldBuild={should_build} | "
+              f"LOS={los_date} | Kernel={kernel_commit} | Header={boot_os_label} (0x{boot_os_raw:08x}) | "
+              f"IKCONFIG={ikconfig_sha16} | Tag={release_tag}"
+          )
+
+          outputs = [
+              ("should_build", should_build),
+              ("is_canonical", "true" if is_canonical else "false"),
+              ("kernel_commit", kernel_commit),
+              ("kernel_short", kernel_short),
+              ("los_date", los_date),
+              ("boot_img_url", boot_img_url),
+              ("boot_img_sha256", boot_img_sha256),
+              ("boot_os_raw", f"0x{boot_os_raw:08x}"),
+              ("boot_os_label", boot_os_label),
+              ("ikconfig_sha16", ikconfig_sha16),
+              ("release_tag", release_tag),
+              ("ksu_variant", ksu_variant),
+              ("build_slug", build_slug),
+              ("enable_susfs", enable_susfs),
+              ("enable_kpm", enable_kpm),
+              ("enable_zram", enable_zram),
+          ]
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out_f:
-              for k, v in [
-                  ("should_build", should_build),
-                  ("kernel_commit", kernel_commit),
-                  ("kernel_short", kernel_short),
-                  ("los_date", los_date),
-                  ("boot_os_raw", f"0x{boot_os_raw:08x}"),
-                  ("boot_os_label", boot_os_label),
-                  ("release_tag", release_tag),
-                  ("ksu_variant", ksu_variant),
-                  ("build_slug", build_slug),
-                  ("enable_susfs", enable_susfs),
-                  ("enable_kpm", enable_kpm),
-                  ("enable_zram", enable_zram),
-              ]:
+              for k, v in outputs:
+                  if "\n" in v or "\r" in v:
+                      print(f"ERROR: Output '{k}' contains newline!", file=sys.stderr)
+                      sys.exit(1)
                   out_f.write(f"{k}={v}\n")
           PYEOF
 
@@ -208,15 +342,19 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     env:
       DEVICE: pdx234
+      IS_CANONICAL: ${{ needs.check.outputs.is_canonical }}
+      TARGET_KERNEL_COMMIT: ${{ needs.check.outputs.kernel_commit }}
       KSU_VARIANT: ${{ needs.check.outputs.ksu_variant }}
       BUILD_SLUG: ${{ needs.check.outputs.build_slug }}
       ENABLE_SUSFS: ${{ needs.check.outputs.enable_susfs }}
       ENABLE_KPM: ${{ needs.check.outputs.enable_kpm }}
       ENABLE_ZRAM: ${{ needs.check.outputs.enable_zram }}
       LOS_DATE: ${{ needs.check.outputs.los_date }}
+      BOOT_IMG_URL: ${{ needs.check.outputs.boot_img_url }}
+      BOOT_IMG_SHA256: ${{ needs.check.outputs.boot_img_sha256 }}
       BOOT_OS_RAW: ${{ needs.check.outputs.boot_os_raw }}
       BOOT_OS_LABEL: ${{ needs.check.outputs.boot_os_label }}
       RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
@@ -256,31 +394,32 @@ jobs:
             unzip
             pigz
         run: |
-          echo 'Acquire::Queue-Mode "host";' | sudo tee /etc/apt/apt.conf.d/99parallel
-          echo 'Acquire::http::Pipeline-Depth "5";' | sudo tee -a /etc/apt/apt.conf.d/99parallel
+          echo 'Acquire::Queue-Mode "host";' | sudo tee /etc/apt/apt.conf.d/99parallel >/dev/null
+          echo 'Acquire::http::Pipeline-Depth "5";' | sudo tee -a /etc/apt/apt.conf.d/99parallel >/dev/null
           sudo apt-get update -qq
-          sudo apt-get install -y ${{ env.PACKAGES }} -qq
+          sudo apt-get install -y $PACKAGES -qq
 
       - name: Initialize build log
         run: |
           echo "=== Build Process Log ===" > error-log-pdx234.txt
           echo "Build started: $(date -u)" >> error-log-pdx234.txt
-          echo "Device: pdx234 | Branch: ${{ env.KERNEL_BRANCH }} | LOS Build: ${{ env.LOS_DATE }}" >> error-log-pdx234.txt
-          echo "Target Kernel Ref: ${{ needs.check.outputs.kernel_commit }}" >> error-log-pdx234.txt
+          echo "Device: pdx234 | Branch: $KERNEL_BRANCH | LOS Build: $LOS_DATE" >> error-log-pdx234.txt
+          echo "Target Kernel Ref: $TARGET_KERNEL_COMMIT" >> error-log-pdx234.txt
           echo "" >> error-log-pdx234.txt
 
       - name: Checkout build configs
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: build-configs
 
       - name: Sync LineageOS 24.0 kernel repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: LineageOS/android_kernel_sony_sm8550
           ref: ${{ needs.check.outputs.kernel_commit }}
           path: kernel
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Record kernel commit & clean tree
         working-directory: kernel
@@ -288,19 +427,69 @@ jobs:
           KCOMMIT=$(git rev-parse HEAD)
           KVER=$(make -s kernelversion)
           echo "Kernel commit: $KCOMMIT (v$KVER)" | tee -a ../error-log-pdx234.txt
-          echo "KERNEL_COMMIT=$KCOMMIT" >> $GITHUB_ENV
-          echo "KERNEL_FULLVER=$KVER" >> $GITHUB_ENV
+          echo "KERNEL_COMMIT=$KCOMMIT" >> "$GITHUB_ENV"
+          echo "KERNEL_FULLVER=$KVER" >> "$GITHUB_ENV"
           make mrproper 2>&1 | tee -a ../error-log-pdx234.txt
 
-      - name: Install exact LOS 24.0 pdx234 defconfig
+      - name: Install LOS 24.0 pdx234 defconfig (auto-extracted IKCONFIG with verified hash)
         working-directory: kernel
         run: |
-          cp ../build-configs/pdx234_defconfig arch/arm64/configs/pdx234_defconfig
-          echo "✓ Installed LOS 24.0 pdx234_defconfig ($(wc -l < arch/arm64/configs/pdx234_defconfig) lines)" | tee -a ../error-log-pdx234.txt
+          python3 - << 'PYEOF'
+          import gzip, hashlib, os, shutil, time, urllib.request
+
+          dest = "arch/arm64/configs/pdx234_defconfig"
+          fallback = "../build-configs/pdx234_defconfig"
+          boot_url = os.environ.get("BOOT_IMG_URL", "").strip()
+          boot_sha = os.environ.get("BOOT_IMG_SHA256", "").strip().lower()
+          source = "repo-fallback"
+
+          if boot_url:
+              for attempt in range(1, 4):
+                  try:
+                      req = urllib.request.Request(boot_url, headers={"User-Agent": "pdx234-kernel-builder/2.1"})
+                      with urllib.request.urlopen(req, timeout=90) as r:
+                          raw = r.read()
+                      if boot_sha:
+                          actual = hashlib.sha256(raw).hexdigest().lower()
+                          assert actual == boot_sha, f"boot.img sha256 mismatch: {actual} != {boot_sha}"
+                      idx = raw.find(b"IKCFG_ST\x1f\x8b\x08")
+                      end = raw.find(b"IKCFG_ED", idx) if idx != -1 else -1
+                      assert idx != -1 and end != -1, "IKCFG gzip markers not found"
+                      cfg = gzip.decompress(raw[idx + 8:end]).decode("utf-8")
+                      lines = cfg.splitlines()
+                      assert len(lines) >= 5000, f"IKCONFIG too short: {len(lines)} lines"
+                      assert "CONFIG_LTO_CLANG_FULL=y" in lines, "Missing CONFIG_LTO_CLANG_FULL=y in IKCONFIG"
+                      assert "CONFIG_CFI_CLANG=y" in lines, "Missing CONFIG_CFI_CLANG=y in IKCONFIG"
+                      with open(dest, "w", encoding="utf-8", newline="\n") as f:
+                          f.write(cfg)
+                      source = "live-ikconfig"
+                      print(f"✓ Extracted live official LOS 24.0 IKCONFIG ({len(lines)} lines)")
+                      break
+                  except Exception as e:
+                      print(f"⚠ IKCONFIG extraction attempt {attempt} failed: {e}")
+                      time.sleep(attempt * 3)
+
+          if source != "live-ikconfig":
+              shutil.copyfile(fallback, dest)
+              lines = open(dest, encoding="utf-8").read().splitlines()
+              print(f"⚠ Fell back to repo pdx234_defconfig ({len(lines)} lines)")
+
+          # Recompute exact IKCONFIG hash from the file actually installed (never stamp live hash on fallback!)
+          actual_lines = open(dest, encoding="utf-8").read().splitlines()
+          norm_lines = [l for l in actual_lines if not l.startswith("# Linux/")]
+          actual_sha16 = hashlib.sha256("\n".join(norm_lines).encode("utf-8")).hexdigest()[:16]
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_f:
+              env_f.write(f"IKCONFIG_SHA16={actual_sha16}\n")
+              env_f.write(f"IKCONFIG_SOURCE={source}\n")
+          msg = f"✓ Active defconfig: source={source}, lines={len(actual_lines)}, sha16={actual_sha16}"
+          print(msg)
+          with open("../error-log-pdx234.txt", "a", encoding="utf-8") as logf:
+              logf.write(msg + "\n")
+          PYEOF
 
       - name: Restore Clang Cache
         id: cache-clang
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: clang
           key: clang-${{ env.AOSP_TOOLCHAIN_BRANCH }}-${{ env.AOSP_CLANG_VERSION }}
@@ -308,13 +497,13 @@ jobs:
       - name: Download Clang
         if: steps.cache-clang.outputs.cache-hit != 'true'
         run: |
-          URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/${{ env.AOSP_TOOLCHAIN_BRANCH }}-release/clang-${{ env.AOSP_CLANG_VERSION }}.tar.gz"
+          URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/${AOSP_TOOLCHAIN_BRANCH}-release/clang-${AOSP_CLANG_VERSION}.tar.gz"
           for attempt in 1 2 3 4; do
             rm -rf clang && mkdir -p clang
             echo "Downloading Clang (attempt $attempt)..." | tee -a error-log-pdx234.txt
             if curl -fLSs --retry 5 --retry-delay 5 --connect-timeout 30 "$URL" -o clang.tar.gz && tar xzf clang.tar.gz -C clang; then
               rm -f clang.tar.gz
-              echo "✓ Clang ${{ env.AOSP_CLANG_VERSION }} ready" | tee -a error-log-pdx234.txt
+              echo "✓ Clang $AOSP_CLANG_VERSION ready" | tee -a error-log-pdx234.txt
               exit 0
             fi
             rm -f clang.tar.gz
@@ -325,7 +514,7 @@ jobs:
 
       - name: Save Clang Cache Immediately
         if: steps.cache-clang.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: clang
           key: clang-${{ env.AOSP_TOOLCHAIN_BRANCH }}-${{ env.AOSP_CLANG_VERSION }}
@@ -333,50 +522,72 @@ jobs:
       - name: Cache ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: kernel-pdx234-los24-${{ env.BUILD_SLUG }}
-          restore-keys: kernel-pdx234-los24-
+          key: kernel-pdx234-los24-${{ env.BUILD_SLUG }}-fulllto-${{ env.AOSP_CLANG_VERSION }}
+          restore-keys: kernel-pdx234-los24-${{ env.BUILD_SLUG }}-fulllto-${{ env.AOSP_CLANG_VERSION }}-
           max-size: 3G
           save: true
 
-      - name: Setup zram and swap (keep Full LTO fast & prevent runner starvation)
+      - name: Setup zram and swap (absorb Full LTO peak & prevent runner starvation)
         run: |
-          # High-priority compressed RAM swap (zram) absorbs Full LTO peak without disk thrashing
+          sudo swapoff -a 2>/dev/null || true
+          sudo rm -f /swapfile /mnt/swapfile
+          # High-priority compressed RAM swap (zram) keeps Full LTO fast without disk thrashing
           sudo modprobe zram || true
           if [ -e /sys/block/zram0/disksize ]; then
+            echo 1 | sudo tee /sys/block/zram0/reset >/dev/null 2>&1 || true
             echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1 || true
             echo 12G | sudo tee /sys/block/zram0/disksize >/dev/null
+            echo 10G | sudo tee /sys/block/zram0/mem_limit >/dev/null 2>&1 || true
             sudo mkswap /dev/zram0
             sudo swapon -p 100 /dev/zram0
           fi
-          # Lower-priority disk swap fallback
-          sudo fallocate -l 20G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon -p 10 /swapfile
+          # Lower-priority disk swap fallback (prefer /mnt ephemeral SSD when large enough)
+          SWAP_PATH="/swapfile"
+          if [ -d /mnt ]; then
+            MNT_FREE_GB=$(df -BG --output=avail /mnt | tail -n 1 | tr -dc '0-9')
+            if [ "${MNT_FREE_GB:-0}" -ge 28 ]; then
+              SWAP_PATH="/mnt/swapfile"
+            fi
+          fi
+          sudo fallocate -l 20G "$SWAP_PATH"
+          sudo chmod 600 "$SWAP_PATH"
+          sudo mkswap "$SWAP_PATH"
+          sudo swapon -p 10 "$SWAP_PATH"
           sudo sysctl -w vm.swappiness=60 || true
           df -h
           free -h
           swapon --show
 
-      - name: Clone KSU and SUSFS dependencies
+      - name: Clone pinned KSU and SUSFS dependencies
         run: |
-          SUSFS_BRANCH="gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}"
+          SUSFS_BRANCH="gki-${ANDROID_VERSION}-${KERNEL_VERSION}"
           echo "Using SUSFS branch: $SUSFS_BRANCH" | tee -a error-log-pdx234.txt
 
-          if [ "${{ env.KSU_VARIANT }}" == "SukiSU" ]; then
-            if ! git clone --depth=1 https://github.com/ShirkNeko/susfs4ksu.git -b "$SUSFS_BRANCH" 2>&1 | tee -a error-log-pdx234.txt; then
-              rm -rf susfs4ksu
-              git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b "$SUSFS_BRANCH" 2>&1 | tee -a error-log-pdx234.txt
+          if [ "$ENABLE_SUSFS" == "true" ]; then
+            if [ "$KSU_VARIANT" == "SukiSU" ]; then
+              if ! git clone --depth=1 https://github.com/ShirkNeko/susfs4ksu.git -b "$SUSFS_BRANCH" 2>&1 | tee -a error-log-pdx234.txt; then
+                rm -rf susfs4ksu
+                git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b "$SUSFS_BRANCH" 2>&1 | tee -a error-log-pdx234.txt
+              fi
+            else
+              git clone https://gitlab.com/simonpunk/susfs4ksu.git -b "$SUSFS_BRANCH" 2>&1 | tee -a error-log-pdx234.txt
+              git -C susfs4ksu checkout "$SUSFS_RESUKISU_PIN" 2>&1 | tee -a error-log-pdx234.txt
             fi
-          else
-            git clone https://gitlab.com/simonpunk/susfs4ksu.git -b "$SUSFS_BRANCH" 2>&1 | tee -a error-log-pdx234.txt
-            git -C susfs4ksu checkout "${{ env.SUSFS_RESUKISU_PIN }}" 2>&1 | tee -a error-log-pdx234.txt
           fi
 
-          git clone --depth=1 https://github.com/ShirkNeko/SukiSU_patch.git 2>&1 | tee -a error-log-pdx234.txt &
-          git clone --depth=1 https://github.com/zzh20188/GKI_KernelSU_SUSFS.git zzh_patches 2>&1 | tee -a error-log-pdx234.txt &
-          wait
-          echo "✓ Dependencies cloned" | tee -a error-log-pdx234.txt
+          if [ "$ENABLE_ZRAM" == "true" ] || [ "$ENABLE_KPM" == "true" ]; then
+            git clone https://github.com/ShirkNeko/SukiSU_patch.git 2>&1 | tee -a error-log-pdx234.txt
+            git -C SukiSU_patch checkout "$SUKISU_PATCH_PIN" 2>&1 | tee -a error-log-pdx234.txt
+          fi
+
+          if [ "$ENABLE_ZRAM" == "true" ]; then
+            git clone https://github.com/zzh20188/GKI_KernelSU_SUSFS.git zzh_patches 2>&1 | tee -a error-log-pdx234.txt
+            git -C zzh_patches checkout "$ZZH_PATCHES_PIN" 2>&1 | tee -a error-log-pdx234.txt
+          fi
+
+          git clone https://github.com/vc-teahouse/Baseband-guard.git bbg_repo 2>&1 | tee -a error-log-pdx234.txt
+          git -C bbg_repo checkout "$BBG_PIN" 2>&1 | tee -a error-log-pdx234.txt
+          echo "✓ Pinned dependencies cloned" | tee -a error-log-pdx234.txt
 
       - name: Upgrade LZ4 to 1.10.0
         if: ${{ env.ENABLE_ZRAM == 'true' }}
@@ -386,9 +597,21 @@ jobs:
           rm -f lib/lz4/lz4_compress.c lib/lz4/lz4_decompress.c lib/lz4/lz4defs.h lib/lz4/lz4hc_compress.c
           cp -r ../zzh_patches/zram/lz4/* ./lib/lz4/
           cp -r ../zzh_patches/zram/include/linux/* ./include/linux/
-          if [ -f "../zzh_patches/zram/${{ env.KERNEL_VERSION }}/lz4_1.10.0.patch" ]; then
-            cp "../zzh_patches/zram/${{ env.KERNEL_VERSION }}/lz4_1.10.0.patch" ./
-            patch -p1 -F 3 --fuzz=5 < lz4_1.10.0.patch 2>&1 | tee -a ../error-log-pdx234.txt || echo "⚠ lz4 patch partial" | tee -a ../error-log-pdx234.txt
+          if [ -f "../zzh_patches/zram/${KERNEL_VERSION}/lz4_1.10.0.patch" ]; then
+            cp "../zzh_patches/zram/${KERNEL_VERSION}/lz4_1.10.0.patch" ./
+            set +e
+            patch -p1 -F 3 --fuzz=5 < lz4_1.10.0.patch 2>&1 | tee -a ../error-log-pdx234.txt
+            PATCH_RC=$?
+            set -e
+            REJS=$(find . -name '*.rej' -not -path './.git/*')
+            if [ -n "$REJS" ] || [ "$PATCH_RC" -ne 0 ]; then
+              echo "✗ lz4_1.10.0.patch failed (rc=$PATCH_RC, rejects=$REJS)" | tee -a ../error-log-pdx234.txt
+              for r in $REJS; do
+                echo "=== $r ===" | tee -a ../error-log-pdx234.txt
+                cat "$r" | tee -a ../error-log-pdx234.txt
+              done
+              exit 1
+            fi
           fi
           if [ -f "fs/f2fs/Makefile" ] && ! grep -qF "f2fs-\$(CONFIG_F2FS_IOSTAT) += iostat.o" "fs/f2fs/Makefile"; then
             echo "f2fs-\$(CONFIG_F2FS_IOSTAT) += iostat.o" >> "fs/f2fs/Makefile"
@@ -397,46 +620,62 @@ jobs:
       - name: Add KernelSU variant
         working-directory: kernel
         run: |
-          echo "--- Adding ${{ env.KSU_VARIANT }} ---" | tee -a ../error-log-pdx234.txt
-          if [ "${{ env.KSU_VARIANT }}" == "ReSukiSU" ]; then
-            SETUP_URL="https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh"
-            BRANCH="-s ${{ env.RESUKISU_PIN }}"
+          echo "--- Adding $KSU_VARIANT ---" | tee -a ../error-log-pdx234.txt
+          if [ "$KSU_VARIANT" == "ReSukiSU" ]; then
+            curl -fLSs --retry 3 "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/${RESUKISU_PIN}/kernel/setup.sh" -o ../ksu_setup.sh
+            bash ../ksu_setup.sh "$RESUKISU_PIN" 2>&1 | tee -a ../error-log-pdx234.txt
+            ACTUAL_KSU=$(git -C KernelSU rev-parse HEAD)
+            [ "$ACTUAL_KSU" == "$RESUKISU_PIN" ] || { echo "✗ ReSukiSU pin mismatch: $ACTUAL_KSU != $RESUKISU_PIN" | tee -a ../error-log-pdx234.txt; exit 1; }
           else
-            SETUP_URL="https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh"
-            BRANCH="-s builtin"
+            curl -fLSs --retry 3 "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" -o ../ksu_setup.sh
+            bash ../ksu_setup.sh builtin 2>&1 | tee -a ../error-log-pdx234.txt
           fi
-          curl -fLSs "$SETUP_URL" | bash $BRANCH 2>&1 | tee -a ../error-log-pdx234.txt
-          test -d KernelSU
-          echo "✓ KernelSU integrated" | tee -a ../error-log-pdx234.txt
+          test -d KernelSU/.git
+          echo "✓ KernelSU integrated (HEAD=$(git -C KernelSU rev-parse --short HEAD), count=$(git -C KernelSU rev-list --count HEAD))" | tee -a ../error-log-pdx234.txt
 
-      - name: Add Baseband-guard LSM
+      - name: Add Baseband-guard LSM (pinned)
         working-directory: kernel
         run: |
-          echo "--- Adding Baseband-guard ---" | tee -a ../error-log-pdx234.txt
-          curl -fLSs "https://raw.githubusercontent.com/vc-teahouse/Baseband-guard/main/setup.sh" | bash 2>&1 | tee -a ../error-log-pdx234.txt || true
+          echo "--- Adding Baseband-guard ($BBG_PIN) ---" | tee -a ../error-log-pdx234.txt
+          cp -r ../bbg_repo ./Baseband-guard
+          bash ./Baseband-guard/setup.sh "$BBG_PIN" 2>&1 | tee -a ../error-log-pdx234.txt
+          ACTUAL_BBG=$(git -C Baseband-guard rev-parse HEAD)
+          [ "$ACTUAL_BBG" == "$BBG_PIN" ] || { echo "✗ Baseband-guard pin mismatch: $ACTUAL_BBG != $BBG_PIN" | tee -a ../error-log-pdx234.txt; exit 1; }
           CONFIG_FILE="arch/arm64/configs/pdx234_defconfig"
-          grep -q '^CONFIG_BBG=y' "$CONFIG_FILE" || echo 'CONFIG_BBG=y' >> "$CONFIG_FILE"
-          sed -i '/^CONFIG_LSM=/d' "$CONFIG_FILE"
-          echo 'CONFIG_LSM="landlock,lockdown,yama,loadpin,safesetid,integrity,selinux,smack,tomoyo,apparmor,bpf,baseband_guard"' >> "$CONFIG_FILE"
+          ./scripts/config --file "$CONFIG_FILE" --enable BBG
+          CUR_LSM=$(grep -m1 '^CONFIG_LSM=' "$CONFIG_FILE" | sed -E 's/^CONFIG_LSM="(.*)"$/\1/' || true)
+          if [ -z "$CUR_LSM" ]; then
+            CUR_LSM="landlock,lockdown,yama,loadpin,safesetid,integrity,selinux,smack,tomoyo,apparmor,bpf"
+          fi
+          if [[ ",$CUR_LSM," != *",baseband_guard,"* ]]; then
+            CUR_LSM="${CUR_LSM},baseband_guard"
+          fi
+          ./scripts/config --file "$CONFIG_FILE" --set-str LSM "$CUR_LSM"
+          echo "✓ CONFIG_LSM=\"$CUR_LSM\"" | tee -a ../error-log-pdx234.txt
 
       - name: Apply SUSFS patches and audit rejects
         if: ${{ env.ENABLE_SUSFS == 'true' }}
         working-directory: kernel
         run: |
           echo "--- Applying SUSFS ---" | tee -a ../error-log-pdx234.txt
-          PATCH_FILE="../susfs4ksu/kernel_patches/50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch"
+          PATCH_FILE="../susfs4ksu/kernel_patches/50_add_susfs_in_gki-${ANDROID_VERSION}-${KERNEL_VERSION}.patch"
           test -f "$PATCH_FILE"
           cp "$PATCH_FILE" ./
           cp -r ../susfs4ksu/kernel_patches/fs/* ./fs/
           cp -r ../susfs4ksu/kernel_patches/include/linux/* ./include/linux/
           set +e
-          patch -p1 --fuzz=3 < "50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch" 2>&1 | tee -a ../error-log-pdx234.txt
-          PATCH_RC=${PIPESTATUS[0]}
+          patch -p1 --fuzz=3 < "50_add_susfs_in_gki-${ANDROID_VERSION}-${KERNEL_VERSION}.patch" 2>&1 | tee -a ../error-log-pdx234.txt
           set -e
 
           # Fix known LOS 24.0 fs/namespace.c Hunk #1 reject caused by extra #include <trace/hooks/blk.h>
           if [ -f "fs/namespace.c.rej" ]; then
             python3 - << 'PYFIX'
+          import re
+          rej = open("fs/namespace.c.rej", "r", encoding="utf-8").read()
+          hunks = re.findall(r"^@@ .*? @@", rej, re.M)
+          assert len(hunks) == 1, f"Expected exactly 1 rejected hunk in fs/namespace.c.rej, got {len(hunks)}: {hunks}"
+          assert "susfs_def.h" in rej and "CL_COPY_MNT_NS" in rej, "Unexpected hunk content in fs/namespace.c.rej!"
+
           p = "fs/namespace.c"
           txt = open(p, "r", encoding="utf-8").read()
           if "linux/susfs_def.h" not in txt:
@@ -466,7 +705,7 @@ jobs:
               txt = txt.replace(old2, new2, 1)
           open(p, "w", encoding="utf-8").write(txt)
           assert "#include <linux/susfs_def.h>" in txt and "#define CL_COPY_MNT_NS" in txt
-          print("✓ Manually applied fs/namespace.c Hunk #1 cleanly (verified both blocks)")
+          print("✓ Verified single expected fs/namespace.c Hunk #1 and applied cleanly")
           PYFIX
             rm -f fs/namespace.c.rej
           fi
@@ -483,7 +722,8 @@ jobs:
             echo "✓ SUSFS patch applied cleanly (0 remaining rejects)" | tee -a ../error-log-pdx234.txt
           fi
 
-      - name: Apply task_mmu.c fix if needed
+      - name: Apply task_mmu.c fix for SUSFS if needed
+        if: ${{ env.ENABLE_SUSFS == 'true' }}
         working-directory: kernel
         run: |
           if grep -qxF $'\t\tgoto show_pad;' ./fs/proc/task_mmu.c; then
@@ -492,7 +732,7 @@ jobs:
             echo "✓ Applied task_mmu.c fix" | tee -a ../error-log-pdx234.txt
           fi
 
-      - name: Apply ZRAM LZ4KD optimization
+      - name: Apply ZRAM LZ4KD optimization and audit rejects
         if: ${{ env.ENABLE_ZRAM == 'true' }}
         working-directory: kernel
         run: |
@@ -500,260 +740,486 @@ jobs:
           cp -r ../SukiSU_patch/other/zram/lz4k/include/linux/* ./include/linux/
           cp -r ../SukiSU_patch/other/zram/lz4k/lib/* ./lib/
           cp -r ../SukiSU_patch/other/zram/lz4k/crypto/* ./crypto/
-          if [ -f "../SukiSU_patch/other/zram/zram_patch/${{ env.KERNEL_VERSION }}/lz4kd.patch" ]; then
-            cp "../SukiSU_patch/other/zram/zram_patch/${{ env.KERNEL_VERSION }}/lz4kd.patch" ./
-            patch -p1 -F 3 < lz4kd.patch 2>&1 | tee -a ../error-log-pdx234.txt || echo "⚠ lz4kd patch partial" | tee -a ../error-log-pdx234.txt
+          if [ -f "../SukiSU_patch/other/zram/zram_patch/${KERNEL_VERSION}/lz4kd.patch" ]; then
+            cp "../SukiSU_patch/other/zram/zram_patch/${KERNEL_VERSION}/lz4kd.patch" ./
+            set +e
+            patch -p1 -F 3 < lz4kd.patch 2>&1 | tee -a ../error-log-pdx234.txt
+            PATCH_RC=$?
+            set -e
+            REJS=$(find . -name '*.rej' -not -path './.git/*')
+            if [ -n "$REJS" ] || [ "$PATCH_RC" -ne 0 ]; then
+              echo "✗ UNRESOLVED LZ4KD PATCH FAILURE (rc=$PATCH_RC):" | tee -a ../error-log-pdx234.txt
+              for r in $REJS; do
+                echo "=== $r ===" | tee -a ../error-log-pdx234.txt
+                cat "$r" | tee -a ../error-log-pdx234.txt
+              done
+              exit 1
+            fi
+            echo "✓ LZ4KD patch applied cleanly (0 rejects)" | tee -a ../error-log-pdx234.txt
           fi
 
-      - name: Configure kernel defconfig
+      - name: Configure kernel defconfig cleanly via scripts/config
         working-directory: kernel
         run: |
           DEFCONFIG="arch/arm64/configs/pdx234_defconfig"
-          {
-            echo "CONFIG_KSU=y"
-            if [ "${{ env.ENABLE_KPM }}" == "true" ]; then
-              echo "CONFIG_KPM=y"
-            fi
-            echo "CONFIG_KSU_SUSFS_SUS_SU=n"
-            if [ "${{ env.ENABLE_SUSFS }}" == "true" ]; then
-              echo "CONFIG_KSU_SUSFS=y"
-              echo "CONFIG_KSU_SUSFS_SUS_PATH=y"
-              echo "CONFIG_KSU_SUSFS_SUS_MOUNT=y"
-              echo "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y"
-              echo "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y"
-              echo "CONFIG_KSU_SUSFS_SUS_KSTAT=y"
-              echo "CONFIG_KSU_SUSFS_SUS_MAP=y"
-              echo "CONFIG_KSU_SUSFS_TRY_UMOUNT=y"
-              echo "CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y"
-              echo "CONFIG_KSU_SUSFS_SPOOF_UNAME=y"
-              echo "CONFIG_KSU_SUSFS_ENABLE_LOG=y"
-              echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y"
-              echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
-              echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y"
-            fi
-            if [ "${{ env.ENABLE_ZRAM }}" == "true" ]; then
-              echo "CONFIG_ZSMALLOC=y"
-              echo "CONFIG_ZRAM=y"
-              echo "CONFIG_CRYPTO_LZ4HC=y"
-              echo "CONFIG_CRYPTO_LZ4K=y"
-              echo "CONFIG_ZRAM_DEF_COMP_LZ4KD=y"
-              echo "CONFIG_CRYPTO_LZ4KD=y"
-              echo "CONFIG_CRYPTO_842=y"
-              echo "CONFIG_ZRAM_WRITEBACK=y"
-              echo "CONFIG_CRYPTO_LZO=y"
-            fi
-            echo "CONFIG_TMPFS_XATTR=y"
-            echo "CONFIG_TMPFS_POSIX_ACL=y"
-            echo "CONFIG_IP_NF_TARGET_TTL=y"
-            echo "CONFIG_IP6_NF_TARGET_HL=y"
-            echo "CONFIG_IP6_NF_MATCH_HL=y"
-            echo "CONFIG_TCP_CONG_ADVANCED=y"
-            echo "CONFIG_TCP_CONG_BBR=y"
-            echo "CONFIG_NET_SCH_FQ=y"
-            echo "CONFIG_DEFAULT_BBR=y"
-            echo "CONFIG_TCP_CONG_BIC=n"
-            echo "CONFIG_TCP_CONG_WESTWOOD=n"
-            echo "CONFIG_TCP_CONG_HTCP=n"
-          } >> "$DEFCONFIG"
+          ./scripts/config --file "$DEFCONFIG" --enable KSU
+          if [ "$ENABLE_KPM" == "true" ]; then
+            ./scripts/config --file "$DEFCONFIG" --enable KPM
+          else
+            ./scripts/config --file "$DEFCONFIG" --disable KPM
+          fi
+          ./scripts/config --file "$DEFCONFIG" --disable KSU_SUSFS_SUS_SU
 
-          FEATURES="${{ env.KERNEL_LOCALVERSION }}"
-          [ "${{ env.ENABLE_SUSFS }}" == "true" ] && FEATURES="${FEATURES}-SUSFS"
-          [ "${{ env.ENABLE_KPM }}" == "true" ] && FEATURES="${FEATURES}-KPM"
-          sed -i 's/CONFIG_LOCALVERSION_AUTO=y/CONFIG_LOCALVERSION_AUTO=n/' "$DEFCONFIG"
-          sed -i "s|CONFIG_LOCALVERSION=\".*\"|CONFIG_LOCALVERSION=\"-${FEATURES}\"|" "$DEFCONFIG"
-          # Keep exact stock CONFIG_LTO_CLANG_FULL=y + CONFIG_CFI_CLANG=y (required for stock vendor_dlkm CFI compatibility)
-          sed -i "s/printf '%s' -dirty/:/" scripts/setlocalversion
-          echo "✓ Kernel localversion: -${FEATURES} (Full LTO)" | tee -a ../error-log-pdx234.txt
+          if [ "$ENABLE_SUSFS" == "true" ]; then
+            for opt in \
+              KSU_SUSFS KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT \
+              KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT \
+              KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SUS_MAP KSU_SUSFS_TRY_UMOUNT \
+              KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT KSU_SUSFS_SPOOF_UNAME \
+              KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+              KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT; do
+              ./scripts/config --file "$DEFCONFIG" --enable "$opt"
+            done
+          else
+            ./scripts/config --file "$DEFCONFIG" --disable KSU_SUSFS
+          fi
 
-      - name: Configure git & ccache
+          if [ "$ENABLE_ZRAM" == "true" ]; then
+            for opt in ZRAM_DEF_COMP_LZORLE ZRAM_DEF_COMP_ZSTD ZRAM_DEF_COMP_LZ4 ZRAM_DEF_COMP_LZO; do
+              ./scripts/config --file "$DEFCONFIG" --disable "$opt"
+            done
+            for opt in \
+              ZSMALLOC ZRAM CRYPTO_LZ4HC CRYPTO_LZ4K \
+              ZRAM_DEF_COMP_LZ4KD CRYPTO_LZ4KD CRYPTO_842 \
+              ZRAM_WRITEBACK CRYPTO_LZO; do
+              ./scripts/config --file "$DEFCONFIG" --enable "$opt"
+            done
+          fi
+
+          for opt in DEFAULT_CUBIC DEFAULT_RENO TCP_CONG_BIC TCP_CONG_WESTWOOD TCP_CONG_HTCP; do
+            ./scripts/config --file "$DEFCONFIG" --disable "$opt"
+          done
+          for opt in \
+            TMPFS_XATTR TMPFS_POSIX_ACL IP_NF_TARGET_TTL \
+            IP6_NF_TARGET_HL IP6_NF_MATCH_HL TCP_CONG_ADVANCED \
+            TCP_CONG_BBR NET_SCH_FQ DEFAULT_BBR; do
+            ./scripts/config --file "$DEFCONFIG" --enable "$opt"
+          done
+
+          # Enforce exact Full LTO + strict CFI ABI (mandatory for Sony pdx234 stock vendor_dlkm)
+          ./scripts/config --file "$DEFCONFIG" --disable LTO_NONE --disable LTO_CLANG_THIN --enable LTO_CLANG_FULL
+          ./scripts/config --file "$DEFCONFIG" --enable CFI_CLANG --enable CFI_CLANG_SHADOW --disable CFI_PERMISSIVE
+
+          FEATURES="los24-${BUILD_SLUG}"
+          [ "$ENABLE_SUSFS" == "true" ] && FEATURES="${FEATURES}-SUSFS"
+          [ "$ENABLE_KPM" == "true" ] && FEATURES="${FEATURES}-KPM"
+          ./scripts/config --file "$DEFCONFIG" --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-${FEATURES}"
+          touch .scmversion
+          echo "KERNEL_LOCALVERSION_FULL=-${FEATURES}" >> "$GITHUB_ENV"
+          echo "✓ Kernel localversion: -${FEATURES} (Full LTO + CFI)" | tee -a ../error-log-pdx234.txt
+
+      - name: Configure ccache & git excludes
         run: |
-          cd kernel
-          git config --global user.email "builder@users.noreply.github.com"
-          git config --global user.name "pdx234-builder"
-          rm -rf .gitmodules 2>/dev/null || true
-          git rm --cached KernelSU 2>/dev/null || true
-          git add .
-          git commit -m "Apply LOS24 ReSukiSU + SUSFS patches" || true
-          cd ..
+          # Exclude injected directories from outer kernel git repo without touching KernelSU/.git
+          {
+            echo "KernelSU/"
+            echo "Baseband-guard/"
+          } >> kernel/.git/info/exclude
 
           ccache -M 3G
           ccache --set-config=compression=true
           ccache --set-config=compression_level=1
           ccache --set-config=compiler_check=content
           ccache --set-config=sloppiness=file_macro,time_macros,include_file_mtime,include_file_ctime
-          echo "CCACHE_COMPRESS=1" >> $GITHUB_ENV
-          echo "CCACHE_COMPRESSLEVEL=1" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=3G" >> $GITHUB_ENV
-          echo "CCACHE_HARDLINK=true" >> $GITHUB_ENV
+          echo "CCACHE_COMPRESS=1" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESSLEVEL=1" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=3G" >> "$GITHUB_ENV"
 
           mkdir -p kernel/out
 
-      - name: Build kernel
+      - name: Build kernel (with pre-compile ABI/config gate)
         working-directory: kernel
-        env:
-          MAKE_ARGS: >-
-            O=out LLVM=1 LLVM_IAS=1 ARCH=arm64
-            -j$(nproc --all) CC="ccache clang"
-            CROSS_COMPILE=aarch64-linux-gnu-
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
-            KCFLAGS="-Wframe-larger-than=15000"
         run: |
-          export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
           export PAHOLE=/usr/bin/pahole
           export BTF_DEBUG_INFO=y
-          make ${{ env.MAKE_ARGS }} pdx234_defconfig 2>&1 | tee build.log
-          make ${{ env.MAKE_ARGS }} prepare 2>&1 | tee -a build.log
-          # Periodic memory heartbeat so runner/logs remain responsive during LTO linking
+          MAKE_ARGS=(
+            O=out
+            LLVM=1
+            LLVM_IAS=1
+            ARCH=arm64
+            "-j$(nproc --all)"
+            "CC=ccache clang"
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            "KCFLAGS=-Wframe-larger-than=15000"
+          )
+          make "${MAKE_ARGS[@]}" pdx234_defconfig 2>&1 | tee build.log
+
+          # Hard pre-compile gate: fail fast in 5 seconds if LTO/CFI/KSU/SUSFS/LSM/BBR/ZRAM drifted
+          echo "=== PRE-COMPILE CONFIG GATE ===" | tee -a ../error-log-pdx234.txt
+          grep -E '^CONFIG_(LTO_CLANG_FULL|LTO_CLANG_THIN|CFI_CLANG|CFI_CLANG_SHADOW|KSU|KSU_SUSFS|KPM|BBG|LSM|ZRAM_DEF_COMP_LZ4KD|DEFAULT_BBR|DEFAULT_TCP_CONG|LOCALVERSION)=' out/.config | tee -a ../error-log-pdx234.txt || true
+          assert_cfg() {
+            grep -qxF "$1" out/.config || { echo "✗ GATE FAIL: missing '$1' in out/.config!" | tee -a ../error-log-pdx234.txt; exit 1; }
+          }
+          assert_no_cfg() {
+            ! grep -qxF "$1" out/.config || { echo "✗ GATE FAIL: forbidden '$1' found in out/.config!" | tee -a ../error-log-pdx234.txt; exit 1; }
+          }
+          assert_cfg 'CONFIG_LTO_CLANG_FULL=y'
+          assert_no_cfg 'CONFIG_LTO_CLANG_THIN=y'
+          assert_no_cfg 'CONFIG_LTO_NONE=y'
+          assert_cfg 'CONFIG_CFI_CLANG=y'
+          assert_cfg 'CONFIG_CFI_CLANG_SHADOW=y'
+          assert_cfg 'CONFIG_KSU=y'
+          assert_cfg 'CONFIG_BBG=y'
+          assert_cfg 'CONFIG_DEFAULT_BBR=y'
+          assert_cfg 'CONFIG_DEFAULT_TCP_CONG="bbr"'
+          assert_cfg "CONFIG_LOCALVERSION=\"${KERNEL_LOCALVERSION_FULL}\""
+          grep -qE '^CONFIG_LSM=".*baseband_guard.*"' out/.config || { echo "✗ GATE FAIL: baseband_guard missing from CONFIG_LSM!" | tee -a ../error-log-pdx234.txt; exit 1; }
+          if [ "$ENABLE_SUSFS" == "true" ]; then
+            assert_cfg 'CONFIG_KSU_SUSFS=y'
+          else
+            assert_no_cfg 'CONFIG_KSU_SUSFS=y'
+          fi
+          if [ "$ENABLE_KPM" == "true" ]; then
+            assert_cfg 'CONFIG_KPM=y'
+          else
+            assert_no_cfg 'CONFIG_KPM=y'
+          fi
+          if [ "$ENABLE_ZRAM" == "true" ]; then
+            assert_cfg 'CONFIG_ZRAM_DEF_COMP_LZ4KD=y'
+          fi
+          echo "✓ Pre-compile config gate passed" | tee -a ../error-log-pdx234.txt
+
+          make "${MAKE_ARGS[@]}" prepare 2>&1 | tee -a build.log
+          # Periodic memory heartbeat so runner/logs remain responsive during Full LTO linking
           (
             while sleep 60; do
               echo "[heartbeat $(date -u +%H:%M:%S)] $(free -h | awk '/Mem:/{printf "RAM %s/%s (avail %s)", $3, $2, $7}') | $(free -h | awk '/Swap:/{printf "Swap %s/%s", $3, $2}')"
             done
           ) &
           HB_PID=$!
-          trap 'kill $HB_PID 2>/dev/null || true' EXIT
-          if ! nice -n 10 ionice -c 3 make ${{ env.MAKE_ARGS }} Image 2>&1 | tee -a build.log; then
-            kill $HB_PID 2>/dev/null || true
+          cleanup_hb() {
+            pkill -P "$HB_PID" 2>/dev/null || true
+            kill "$HB_PID" 2>/dev/null || true
+          }
+          trap cleanup_hb EXIT
+          if ! nice -n 10 ionice -c 3 make "${MAKE_ARGS[@]}" Image 2>&1 | tee -a build.log; then
+            cleanup_hb
             echo "✗ KERNEL BUILD FAILED! Last 120 lines:" | tee -a ../error-log-pdx234.txt
             tail -120 build.log | tee -a ../error-log-pdx234.txt
             exit 1
           fi
-          kill $HB_PID 2>/dev/null || true
+          cleanup_hb
           test -f out/arch/arm64/boot/Image
-          echo "✓ Kernel Image built:" | tee -a ../error-log-pdx234.txt
+          KREL=$(cat out/include/config/kernel.release)
+          echo "KERNEL_RELEASE=$KREL" >> "$GITHUB_ENV"
+          echo "✓ Kernel Image built ($KREL):" | tee -a ../error-log-pdx234.txt
           ls -lh out/arch/arm64/boot/Image | tee -a ../error-log-pdx234.txt
 
       - name: Apply KPM patch
         if: ${{ env.ENABLE_KPM == 'true' }}
         run: |
           cd kernel/out/arch/arm64/boot/
-          if [ -f "$GITHUB_WORKSPACE/SukiSU_patch/kpm/patch_linux" ]; then
-            cp "$GITHUB_WORKSPACE/SukiSU_patch/kpm/patch_linux" ./patch_linux
-          else
-            curl -fLSs --retry 5 --retry-delay 5 "https://github.com/SukiSU-Nova/SukiSU_KernelPatch_patch/releases/download/0.14.0/patch_linux" -o patch_linux
-          fi
+          cp "$GITHUB_WORKSPACE/SukiSU_patch/kpm/patch_linux" ./patch_linux
           chmod +x patch_linux
           ./patch_linux 2>&1 | tee -a "$GITHUB_WORKSPACE/error-log-pdx234.txt"
-          test -f oImage
+          test -s oImage
           rm -f Image
           mv oImage Image
-          test -f Image
           echo "✓ KPM patched Image ready ($(stat -c%s Image) bytes)" | tee -a "$GITHUB_WORKSPACE/error-log-pdx234.txt"
 
-      - name: Verify compiled Image & package AnyKernel3 + boot.img
+      - name: Verify compiled Image (embedded IKCONFIG + ABI gate) & package AnyKernel3 + boot.img
         run: |
-          IMG="kernel/out/arch/arm64/boot/Image"
-          echo "=== VERIFYING IMAGE STRINGS ===" | tee -a error-log-pdx234.txt
-          { strings "$IMG" | grep -m 3 -E "Linux version 5\.15\." || true; } | tee -a error-log-pdx234.txt
-          SUSFS_HIT=$(strings "$IMG" | grep -ic "susfs" || true)
-          KSU_HIT=$(strings "$IMG" | grep -ic "kernelsu" || true)
-          echo "SUSFS string hits: $SUSFS_HIT | KernelSU string hits: $KSU_HIT" | tee -a error-log-pdx234.txt
-
-          cp "$IMG" Image-pdx234
-
-          # 1. Package AnyKernel3
-          git clone --depth=1 https://github.com/WildKernels/AnyKernel3.git -b gki-2.0 AnyKernel3-pdx234
-          cp "$IMG" AnyKernel3-pdx234/Image
-          (cd AnyKernel3-pdx234 && zip -r9 -q "../AnyKernel3-pdx234-los24-${{ env.BUILD_SLUG }}-susfs.zip" * -x .git .github README.md '*placeholder')
-
-          # 2. Package ready-to-flash Boot Header v4 boot.img (auto-matched to latest official LOS 24.0 boot.img header)
+          # 1. Hard post-build gate directly against compiled Image binary + embedded IKCONFIG
           python3 - << 'PYEOF'
+          import gzip, os, re, sys
+
+          img_path = "kernel/out/arch/arm64/boot/Image"
+          img = open(img_path, "rb").read()
+          img_sz = len(img)
+          krel = os.environ["KERNEL_RELEASE"].strip()
+          enable_susfs = os.environ["ENABLE_SUSFS"] == "true"
+          enable_kpm = os.environ["ENABLE_KPM"] == "true"
+
+          # Verify embedded Linux version banner matches exact kernel.release (avoid false-matching format strings like 'Linux version %s')
+          pat = rb"Linux version " + re.escape(krel.encode("utf-8")) + rb" ([^\x00\n]+)"
+          m = re.search(pat, img)
+          assert m, f"Could not find 'Linux version {krel} ...' banner in Image!"
+          banner = f"{krel} " + m.group(1).decode("utf-8", errors="replace")
+
+          # Verify embedded IKCONFIG inside the FINAL compiled Image itself
+          idx = img.find(b"IKCFG_ST\x1f\x8b\x08")
+          end = img.find(b"IKCFG_ED", idx) if idx != -1 else -1
+          assert idx != -1 and end != -1, "Embedded IKCONFIG missing from compiled Image!"
+          cfg_lines = set(gzip.decompress(img[idx + 8:end]).decode("utf-8", errors="replace").splitlines())
+
+          required = [
+              "CONFIG_LTO_CLANG_FULL=y",
+              "CONFIG_CFI_CLANG=y",
+              "CONFIG_CFI_CLANG_SHADOW=y",
+              "CONFIG_KSU=y",
+              "CONFIG_BBG=y",
+              "CONFIG_DEFAULT_BBR=y",
+          ]
+          if enable_susfs:
+              required.append("CONFIG_KSU_SUSFS=y")
+          if enable_kpm:
+              required.append("CONFIG_KPM=y")
+          for opt in required:
+              assert opt in cfg_lines, f"GATE FAIL: Compiled Image IKCONFIG missing '{opt}'!"
+
+          forbidden = ["CONFIG_LTO_CLANG_THIN=y", "CONFIG_LTO_NONE=y"]
+          if not enable_kpm:
+              forbidden.append("CONFIG_KPM=y")
+          if not enable_susfs:
+              forbidden.append("CONFIG_KSU_SUSFS=y")
+          for opt in forbidden:
+              assert opt not in cfg_lines, f"GATE FAIL: Compiled Image IKCONFIG has forbidden '{opt}'!"
+
+          # Verify Image size within safe boot partition bounds (40 MiB .. 90 MiB)
+          assert 40 * 1024 * 1024 <= img_sz <= 90 * 1024 * 1024, f"GATE FAIL: Image size {img_sz} out of safe range!"
+
+          # Verify KSU / SUSFS symbols present in final Image
+          low = img.lower()
+          ksu_hits = low.count(b"kernelsu")
+          susfs_hits = low.count(b"susfs")
+          assert ksu_hits >= 150, f"GATE FAIL: KernelSU string hits too low ({ksu_hits})"
+          if enable_susfs:
+              assert susfs_hits >= 100, f"GATE FAIL: SUSFS string hits too low ({susfs_hits})"
+
+          summary = f"✓ Post-build Image gate PASSED: {krel} | {img_sz} bytes | IKCONFIG verified (Full LTO + CFI + KSU) | KSU hits={ksu_hits} | SUSFS hits={susfs_hits}"
+          print(summary)
+          with open("error-log-pdx234.txt", "a", encoding="utf-8") as logf:
+              logf.write("=== POST-BUILD IMAGE GATE ===\n")
+              logf.write(f"Linux version {banner}\n")
+              logf.write(summary + "\n")
+          PYEOF
+
+          cp kernel/out/arch/arm64/boot/Image Image-pdx234
+
+          # Compute exact artifact suffix based on actual enabled features
+          FEAT_SUFFIX="${BUILD_SLUG}"
+          [ "$ENABLE_SUSFS" == "true" ] && FEAT_SUFFIX="${FEAT_SUFFIX}-susfs"
+          [ "$ENABLE_KPM" == "true" ] && FEAT_SUFFIX="${FEAT_SUFFIX}-kpm"
+          echo "FEAT_SUFFIX=$FEAT_SUFFIX" >> "$GITHUB_ENV"
+
+          # 2. Package pinned AnyKernel3 & verify zip integrity (pipefail-safe)
+          git clone https://github.com/WildKernels/AnyKernel3.git -b gki-2.0 AnyKernel3-pdx234
+          git -C AnyKernel3-pdx234 checkout "$ANYKERNEL3_PIN"
+          cp Image-pdx234 AnyKernel3-pdx234/Image
+          AK3_ZIP="AnyKernel3-pdx234-los24-${FEAT_SUFFIX}.zip"
+          (cd AnyKernel3-pdx234 && zip -r9 -q "../$AK3_ZIP" * -x .git .github README.md '*placeholder')
+          unzip -tq "$AK3_ZIP"
+          ZIP_LIST=$(unzip -Z1 "$AK3_ZIP")
+          printf '%s\n' "$ZIP_LIST" | grep -Fxq "Image" || { echo "✗ GATE FAIL: $AK3_ZIP missing Image!"; exit 1; }
+          echo "✓ Verified $AK3_ZIP"
+
+          # 3. Package & strictly verify Boot Header v4 boot.img
+          BOOT_OUT="boot-pdx234-los24-${FEAT_SUFFIX}.img"
+          BOOT_OUT="$BOOT_OUT" python3 - << 'PYEOF'
           import os, struct
           img = open("Image-pdx234", "rb").read()
           page = 4096
           header_size = 1584
           header_ver = 4
-          os_version = int(os.environ.get("BOOT_OS_RAW", "0x220001ac"), 0)
+          os_version = int(os.environ["BOOT_OS_RAW"], 0)
+          assert os_version != 0, "BOOT_OS_RAW must be non-zero"
           hdr = bytearray(page)
           struct.pack_into("<8sIIII", hdr, 0, b"ANDROID!", len(img), 0, os_version, header_size)
           struct.pack_into("<I", hdr, 40, header_ver)
           pad_len = (page - (len(img) % page)) % page
-          out_path = f"boot-pdx234-los24-{os.environ['BUILD_SLUG']}-susfs.img"
+          out_path = os.environ["BOOT_OUT"]
           with open(out_path, "wb") as f:
               f.write(hdr)
               f.write(img)
               f.write(b"\x00" * pad_len)
-          print(f"Built {out_path}: {os.path.getsize(out_path)} bytes (kernel={len(img)}, os_version=0x{os_version:08x})")
+          total_sz = os.path.getsize(out_path)
+          assert total_sz % page == 0, f"boot.img not page-aligned: {total_sz}"
+          assert total_sz <= 100663296, f"boot.img exceeds 96MB boot partition: {total_sz}"
+          chk = open(out_path, "rb").read(64)
+          m, ks, rs, ov, hs = struct.unpack_from("<8sIIII", chk, 0)
+          hv, = struct.unpack_from("<I", chk, 40)
+          assert m == b"ANDROID!" and ks == len(img) and rs == 0 and ov == os_version and hs == header_size and hv == header_ver
+          print(f"✓ Built & verified {out_path}: {total_sz} bytes (kernel={len(img)}, os_version=0x{os_version:08x})")
           PYEOF
 
-          # 3. Save build summary
+          # 4. Save build summary
+          KSU_PIN_LABEL=$( [ "$KSU_VARIANT" == "ReSukiSU" ] && printf '%s' "$RESUKISU_PIN" || printf 'builtin' )
+          if [ "$ENABLE_SUSFS" == "true" ]; then
+            SUSFS_PIN_LABEL=$( [ "$KSU_VARIANT" == "ReSukiSU" ] && printf '%s' "$SUSFS_RESUKISU_PIN" || printf 'latest' )
+          else
+            SUSFS_PIN_LABEL="disabled"
+          fi
           {
             echo "=== Build Summary ==="
             echo "Device: pdx234 (Sony Xperia 1 V)"
-            echo "ROM Base: LineageOS 24.0 (${{ env.LOS_DATE }}, ${{ env.BOOT_OS_LABEL }})"
-            echo "Kernel Version: ${{ env.KERNEL_FULLVER }}"
-            echo "Kernel Commit: ${{ env.KERNEL_COMMIT }}"
-            echo "Boot Header os_version: ${{ env.BOOT_OS_RAW }}"
-            echo "KSU Variant: ${{ env.KSU_VARIANT }}"
-            echo "SUSFS: ${{ env.ENABLE_SUSFS }} (pin ${{ env.SUSFS_RESUKISU_PIN }})"
-            echo "KPM: ${{ env.ENABLE_KPM }}"
-            echo "ZRAM/LZ4KD: ${{ env.ENABLE_ZRAM }}"
-            echo "Clang: ${{ env.AOSP_TOOLCHAIN_BRANCH }}-${{ env.AOSP_CLANG_VERSION }}"
+            echo "ROM Base: LineageOS 24.0 ($LOS_DATE, $BOOT_OS_LABEL)"
+            echo "Kernel Release: $KERNEL_RELEASE"
+            echo "Kernel Commit: $KERNEL_COMMIT"
+            echo "IKCONFIG: $IKCONFIG_SHA16 (source: $IKCONFIG_SOURCE)"
+            echo "Boot Header os_version: $BOOT_OS_RAW"
+            echo "LTO/CFI: Full LTO (CONFIG_LTO_CLANG_FULL=y, CONFIG_CFI_CLANG=y)"
+            echo "KSU Variant: $KSU_VARIANT (pin: $KSU_PIN_LABEL)"
+            echo "SUSFS: $ENABLE_SUSFS (pin: $SUSFS_PIN_LABEL)"
+            echo "KPM: $ENABLE_KPM"
+            echo "ZRAM/LZ4KD: $ENABLE_ZRAM"
+            echo "Clang: ${AOSP_TOOLCHAIN_BRANCH}-${AOSP_CLANG_VERSION}"
             echo "Build Date: $(date -u)"
             echo ""
             cat error-log-pdx234.txt
           } > build-info-pdx234.txt
 
-      - name: Fetch Manager APK & SUSFS Module + Create Release
+      - name: Fetch Manager APK & SUSFS Module + Atomically Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p release-assets
+          rm -rf release-assets tmp-dl
+          mkdir -p release-assets tmp-dl
           cp Image-pdx234 release-assets/
-          cp AnyKernel3-pdx234-los24-*.zip release-assets/
-          cp boot-pdx234-los24-*.img release-assets/
+          cp "AnyKernel3-pdx234-los24-${FEAT_SUFFIX}.zip" release-assets/
+          cp "boot-pdx234-los24-${FEAT_SUFFIX}.img" release-assets/
           cp build-info-pdx234.txt release-assets/
 
+          fetch_verified_zip() {
+            local url="$1"
+            local name
+            name="$(basename -- "$2")"
+            local tmp="tmp-dl/$name"
+            rm -f "$tmp"
+            if curl -fLSs --retry 5 --retry-delay 5 -o "$tmp" "$url" && [ -s "$tmp" ] && unzip -tq "$tmp" >/dev/null 2>&1; then
+              mv "$tmp" "release-assets/$name"
+              echo "✓ Verified helper asset: $name"
+            else
+              rm -f "$tmp"
+              echo "⚠ Optional helper asset unavailable/invalid (skipped): $name"
+            fi
+          }
+
           # Fetch matching Manager APK(s)
-          if [ "${{ env.KSU_VARIANT }}" == "ReSukiSU" ]; then
-            curl -fLSs --retry 5 --retry-delay 5 -o release-assets/ReSukiSU_v4.1.0-spoofed_34943-arm64-v8a-release.apk \
-              "https://github.com/spacealtctrl/a16_sony_sm8550_SukiSU_SUSFS/releases/download/multi-device-v2.1.0-r4/ReSukiSU_v4.1.0-spoofed_34943-arm64-v8a-release.apk" || true
-            curl -fLSs --retry 5 --retry-delay 5 -o release-assets/ReSukiSU_v4.1.0_34943-arm64-v8a-release.apk \
-              "https://github.com/spacealtctrl/a16_sony_sm8550_SukiSU_SUSFS/releases/download/multi-device-v2.1.0-r4/ReSukiSU_v4.1.0_34943-arm64-v8a-release.apk" || true
+          if [ "$KSU_VARIANT" == "ReSukiSU" ]; then
+            fetch_verified_zip \
+              "https://github.com/spacealtctrl/a16_sony_sm8550_SukiSU_SUSFS/releases/download/multi-device-v2.1.0-r4/ReSukiSU_v4.1.0-spoofed_34943-arm64-v8a-release.apk" \
+              "ReSukiSU_v4.1.0-spoofed_34943-arm64-v8a-release.apk"
+            fetch_verified_zip \
+              "https://github.com/spacealtctrl/a16_sony_sm8550_SukiSU_SUSFS/releases/download/multi-device-v2.1.0-r4/ReSukiSU_v4.1.0_34943-arm64-v8a-release.apk" \
+              "ReSukiSU_v4.1.0_34943-arm64-v8a-release.apk"
           else
-            RUN_IDS=$(gh api "repos/SukiSU-Ultra/SukiSU-Ultra/actions/workflows/build-manager.yml/runs?status=success&per_page=5" -q '.workflow_runs[].id' 2>/dev/null || true)
-            for RUN_ID in $RUN_IDS; do
-              rm -rf manager-dl
-              if gh run download "$RUN_ID" -R "SukiSU-Ultra/SukiSU-Ultra" -n "manager" -D manager-dl 2>/dev/null; then
-                for apk in $(find manager-dl -name '*.apk'); do
-                  cp "$apk" "release-assets/$(basename "$apk")"
-                done
-                break
-              fi
-            done
+            SUKISU_APK_INFO=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/SukiSU-Ultra/SukiSU-Ultra/releases/latest" | python3 -c "import os,sys,json; assets=json.load(sys.stdin).get('assets',[]); apks=[x for x in assets if x.get('name','').endswith('.apk')]; arm=[x for x in apks if 'arm64-v8a' in x.get('name','')]; pick=(arm or apks); print((os.path.basename(pick[0]['name']) + '|' + pick[0]['browser_download_url']) if pick else '')" || true)
+            if [ -n "$SUKISU_APK_INFO" ]; then
+              fetch_verified_zip "${SUKISU_APK_INFO#*|}" "${SUKISU_APK_INFO%%|*}"
+            fi
           fi
 
-          # Fetch sidex15 ksu_module_susfs (with clean decoded filename + fallback)
-          SUSFS_INFO=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/sidex15/ksu_module_susfs/releases/latest" | python3 -c "import sys,json; a=json.load(sys.stdin).get('assets',[]); print((a[0]['name'] + '|' + a[0]['browser_download_url']) if a else '')" || true)
-          if [ -n "$SUSFS_INFO" ]; then
-            SUSFS_NAME="${SUSFS_INFO%%|*}"
-            SUSFS_URL="${SUSFS_INFO#*|}"
-            curl -fLSs --retry 5 --retry-delay 5 -o "release-assets/$SUSFS_NAME" "$SUSFS_URL" || true
-          else
-            curl -fLSs --retry 5 --retry-delay 5 -o "release-assets/ksu_module_susfs_1.5.2+.zip" \
-              "https://github.com/sidex15/susfs4ksu-module/releases/download/v1.5.2%2B_R28/ksu_module_susfs_1.5.2%2B.zip" || true
+          # Fetch sidex15/susfs4ksu-module only when SUSFS is enabled (v1.5.2+_R28 supports SUSFS v2.1.0)
+          if [ "$ENABLE_SUSFS" == "true" ]; then
+            SUSFS_INFO=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/sidex15/susfs4ksu-module/releases/latest" | python3 -c "import os,sys,json; a=[x for x in json.load(sys.stdin).get('assets',[]) if x.get('name','').endswith('.zip')]; print((os.path.basename(a[0]['name']) + '|' + a[0]['browser_download_url']) if a else '')" || true)
+            if [ -n "$SUSFS_INFO" ]; then
+              fetch_verified_zip "${SUSFS_INFO#*|}" "${SUSFS_INFO%%|*}"
+            else
+              fetch_verified_zip \
+                "https://github.com/sidex15/susfs4ksu-module/releases/download/v1.5.2%2B_R28/ksu_module_susfs_1.5.2%2B.zip" \
+                "ksu_module_susfs_1.5.2+.zip"
+            fi
           fi
 
-          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          # Generate SHA256SUMS outside release-assets first to avoid self-hashing
+          (cd release-assets && sha256sum -- * > ../SHA256SUMS.txt)
+          mv SHA256SUMS.txt release-assets/SHA256SUMS.txt
           ls -lh release-assets/
 
-          TAG="${{ env.RELEASE_TAG }}"
-          cat > release-notes.md <<EOF
-          Built on LineageOS 24.0 (${{ env.LOS_DATE }}, kernel \`${{ env.KERNEL_FULLVER }}\`, commit \`${{ env.KERNEL_COMMIT }}\`).
-          - Variant: ${{ env.KSU_VARIANT }} | SUSFS: ${{ env.ENABLE_SUSFS }} | KPM: ${{ env.ENABLE_KPM }} | ZRAM/LZ4KD: ${{ env.ENABLE_ZRAM }} | Baseband-guard | BBR
-          - Boot Header v4: ${{ env.BOOT_OS_LABEL }} (\`${{ env.BOOT_OS_RAW }}\`)
-          - Includes both AnyKernel3 zip and ready-to-flash \`boot.img\`.
-          EOF
-          gh release delete "$TAG" --repo "${{ github.repository }}" --yes 2>/dev/null || true
-          gh release create "$TAG" \
-            --repo "${{ github.repository }}" \
-            --title "Xperia 1 V (pdx234) LOS 24.0 (${{ env.LOS_DATE }}) Kernel v${{ env.KERNEL_FULLVER }}: ${{ env.KSU_VARIANT }} + SUSFS" \
-            --notes-file release-notes.md \
-            --target "${{ github.sha }}" \
-            release-assets/*
+          KSU_PIN_SHORT=$( [ "$KSU_VARIANT" == "ReSukiSU" ] && printf '%s' "${RESUKISU_PIN:0:8}" || printf 'builtin' )
+          if [ "$ENABLE_SUSFS" == "true" ]; then
+            SUSFS_PIN_SHORT=$( [ "$KSU_VARIANT" == "ReSukiSU" ] && printf '%s' "${SUSFS_RESUKISU_PIN:0:8}" || printf 'latest' )
+            TITLE_SUFFIX=" + SUSFS"
+          else
+            SUSFS_PIN_SHORT="disabled"
+            TITLE_SUFFIX=""
+          fi
+          TITLE="Xperia 1 V (pdx234) LOS 24.0 (${LOS_DATE}) Kernel v${KERNEL_FULLVER}: ${KSU_VARIANT}${TITLE_SUFFIX}"
 
-      - name: Upload artifacts (always, including logs on failure)
-        if: always()
-        uses: actions/upload-artifact@v4
+          cat > release-notes.md <<EOF
+          Built on LineageOS 24.0 (${LOS_DATE}, kernel \`${KERNEL_RELEASE}\`, commit \`${KERNEL_COMMIT}\`).
+          - Variant: ${KSU_VARIANT} | SUSFS: ${ENABLE_SUSFS} | KPM: ${ENABLE_KPM} | ZRAM/LZ4KD: ${ENABLE_ZRAM} | Baseband-guard | BBR
+          - Pins: KSU=${KSU_PIN_SHORT} | SUSFS=${SUSFS_PIN_SHORT} | Clang=${AOSP_CLANG_VERSION}
+          - LTO/CFI: Full LTO (\`CONFIG_LTO_CLANG_FULL=y\`) + \`CONFIG_CFI_CLANG=y\` | IKCONFIG: \`${IKCONFIG_SHA16}\` (${IKCONFIG_SOURCE})
+          - Boot Header v4: ${BOOT_OS_LABEL} (\`${BOOT_OS_RAW}\`)
+          - Includes both AnyKernel3 zip and ready-to-flash \`boot.img\` (\`fastboot flash boot_<slot> boot-pdx234-los24-${FEAT_SUFFIX}.img\`).
+          EOF
+
+          LATEST_FLAG="--latest=false"
+          if [ "$IS_CANONICAL" == "true" ]; then
+            LATEST_FLAG="--latest"
+          fi
+
+          # Atomic release publish / in-place update with retry & stale asset pruning
+          REL_EXISTS="false"
+          for attempt in 1 2 3; do
+            set +e
+            VIEW_ERR=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" 2>&1 >/dev/null)
+            VIEW_RC=$?
+            set -e
+            if [ "$VIEW_RC" -eq 0 ]; then
+              REL_EXISTS="true"
+              break
+            elif echo "$VIEW_ERR" | grep -qi "release not found"; then
+              REL_EXISTS="false"
+              break
+            else
+              echo "⚠ Transient gh release view error (attempt $attempt): $VIEW_ERR"
+              [ "$attempt" -eq 3 ] && exit 1
+              sleep $((attempt * 3))
+            fi
+          done
+
+          if [ "$REL_EXISTS" == "true" ]; then
+            echo "Updating existing release $RELEASE_TAG in place..."
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber release-assets/*
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft=false \
+              $LATEST_FLAG \
+              --title "$TITLE" \
+              --notes-file release-notes.md
+            # Prune obsolete assets not in current release-assets/
+            REMOTE_ASSETS=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            while IFS= read -r old_asset; do
+              [ -z "$old_asset" ] && continue
+              if [ ! -f "release-assets/$old_asset" ]; then
+                echo "Pruning stale asset: $old_asset"
+                gh release delete-asset "$RELEASE_TAG" "$old_asset" --repo "$GITHUB_REPOSITORY" --yes || true
+              fi
+            done <<< "$REMOTE_ASSETS"
+          else
+            echo "Creating draft release $RELEASE_TAG and uploading assets..."
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --title "$TITLE" \
+              --notes-file release-notes.md \
+              --target "$GITHUB_SHA" \
+              release-assets/*
+            # Retry view/asset-check/edit to absorb GitHub draft replication & asset indexing lag
+            PUBLISHED="false"
+            for attempt in 1 2 3 4 5; do
+              sleep 2
+              if ATTACHED=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null) \
+                && printf '%s\n' "$ATTACHED" | grep -Fxq "boot-pdx234-los24-${FEAT_SUFFIX}.img" \
+                && printf '%s\n' "$ATTACHED" | grep -Fxq "AnyKernel3-pdx234-los24-${FEAT_SUFFIX}.zip" \
+                && printf '%s\n' "$ATTACHED" | grep -Fxq "SHA256SUMS.txt" \
+                && gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false $LATEST_FLAG; then
+                PUBLISHED="true"
+                break
+              fi
+              echo "Waiting for draft release replication / asset indexing (attempt $attempt)..."
+            done
+            [ "$PUBLISHED" == "true" ] || { echo "✗ Failed to verify/publish draft release $RELEASE_TAG!"; exit 1; }
+          fi
+          echo "✓ Published release $RELEASE_TAG (latest=$IS_CANONICAL)"
+
+      - name: Upload artifacts (on completion or failure, skip if cancelled)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
         with:
           name: pdx234-los24-${{ env.BUILD_SLUG }}-build
           path: |
