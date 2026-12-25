@@ -338,14 +338,25 @@ jobs:
           max-size: 3G
           save: true
 
-      - name: Setup swap
+      - name: Setup zram and swap (keep Full LTO fast & prevent runner starvation)
         run: |
-          sudo fallocate -l 16G /swapfile
+          # High-priority compressed RAM swap (zram) absorbs Full LTO peak without disk thrashing
+          sudo modprobe zram || true
+          if [ -e /sys/block/zram0/disksize ]; then
+            echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1 || true
+            echo 12G | sudo tee /sys/block/zram0/disksize >/dev/null
+            sudo mkswap /dev/zram0
+            sudo swapon -p 100 /dev/zram0
+          fi
+          # Lower-priority disk swap fallback
+          sudo fallocate -l 20G /swapfile
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile
-          sudo swapon /swapfile
+          sudo swapon -p 10 /swapfile
+          sudo sysctl -w vm.swappiness=60 || true
           df -h
           free -h
+          swapon --show
 
       - name: Clone KSU and SUSFS dependencies
         run: |
@@ -550,13 +561,9 @@ jobs:
           [ "${{ env.ENABLE_KPM }}" == "true" ] && FEATURES="${FEATURES}-KPM"
           sed -i 's/CONFIG_LOCALVERSION_AUTO=y/CONFIG_LOCALVERSION_AUTO=n/' "$DEFCONFIG"
           sed -i "s|CONFIG_LOCALVERSION=\".*\"|CONFIG_LOCALVERSION=\"-${FEATURES}\"|" "$DEFCONFIG"
-          # Use ThinLTO instead of Full LTO so GitHub Actions 16GB runners never OOM/starve during LTO vmlinux.o
-          # (keeps CONFIG_CFI_CLANG=y, CONFIG_MODVERSIONS=y, and vendor_dlkm module ABI 100% intact)
-          sed -i 's/^CONFIG_LTO_CLANG_FULL=y/# CONFIG_LTO_CLANG_FULL is not set/' "$DEFCONFIG"
-          sed -i 's/^# CONFIG_LTO_CLANG_THIN is not set/CONFIG_LTO_CLANG_THIN=y/' "$DEFCONFIG"
-          grep -q '^CONFIG_LTO_CLANG_THIN=y' "$DEFCONFIG" || echo 'CONFIG_LTO_CLANG_THIN=y' >> "$DEFCONFIG"
+          # Keep exact stock CONFIG_LTO_CLANG_FULL=y + CONFIG_CFI_CLANG=y (required for stock vendor_dlkm CFI compatibility)
           sed -i "s/printf '%s' -dirty/:/" scripts/setlocalversion
-          echo "✓ Kernel localversion: -${FEATURES} (ThinLTO)" | tee -a ../error-log-pdx234.txt
+          echo "✓ Kernel localversion: -${FEATURES} (Full LTO)" | tee -a ../error-log-pdx234.txt
 
       - name: Configure git & ccache
         run: |
@@ -604,7 +611,7 @@ jobs:
           ) &
           HB_PID=$!
           trap 'kill $HB_PID 2>/dev/null || true' EXIT
-          if ! nice -n 10 make ${{ env.MAKE_ARGS }} Image 2>&1 | tee -a build.log; then
+          if ! nice -n 10 ionice -c 3 make ${{ env.MAKE_ARGS }} Image 2>&1 | tee -a build.log; then
             kill $HB_PID 2>/dev/null || true
             echo "✗ KERNEL BUILD FAILED! Last 120 lines:" | tee -a ../error-log-pdx234.txt
             tail -120 build.log | tee -a ../error-log-pdx234.txt
