@@ -1,6 +1,9 @@
 name: Build pdx234 LOS24 Kernel (ReSukiSU + SUSFS)
 
 on:
+  schedule:
+    # LineageOS builds pdx234 every Sunday night UTC; check every Monday & Thursday 08:00 UTC (16:00 CST)
+    - cron: '0 8 * * 1,4'
   workflow_dispatch:
     inputs:
       ksu_variant:
@@ -19,7 +22,7 @@ on:
       enable_kpm:
         description: 'Enable KPM (Kernel Patch Module)'
         required: true
-        default: true
+        default: false
         type: boolean
       enable_zram:
         description: 'Enable ZRAM optimizations (LZ4 1.10.0 + LZ4KD)'
@@ -27,10 +30,19 @@ on:
         default: true
         type: boolean
       release_version:
-        description: 'Release Version Tag Suffix'
+        description: 'Release Version Tag Suffix (use "auto" for <los_date>-<short_sha>)'
         required: true
-        default: 'v2.1.0-r1'
+        default: 'auto'
         type: string
+      kernel_ref:
+        description: 'Kernel ref ("auto" = latest official LOS pdx234 build-manifest commit)'
+        required: false
+        default: 'auto'
+        type: string
+
+concurrency:
+  group: build-pdx234-los24
+  cancel-in-progress: false
 
 env:
   AOSP_TOOLCHAIN_BRANCH: android16
@@ -41,19 +53,173 @@ env:
   KERNEL_VERSION: '5.15'
   SUSFS_RESUKISU_PIN: e4bd49f708108cc829fe7ca079312ea8fefa89f8
   RESUKISU_PIN: a13d71f699093f0c1da7ba442881eccaa8e4321a
-  BOOT_OS_VERSION: '17.0.0'
-  BOOT_OS_PATCH_LEVEL: '2026-11'
 
 jobs:
+  check:
+    name: Check LineageOS pdx234 Kernel Update
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      kernel_commit: ${{ steps.resolve.outputs.kernel_commit }}
+      kernel_short: ${{ steps.resolve.outputs.kernel_short }}
+      los_date: ${{ steps.resolve.outputs.los_date }}
+      boot_os_raw: ${{ steps.resolve.outputs.boot_os_raw }}
+      boot_os_label: ${{ steps.resolve.outputs.boot_os_label }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      ksu_variant: ${{ steps.resolve.outputs.ksu_variant }}
+      build_slug: ${{ steps.resolve.outputs.build_slug }}
+      enable_susfs: ${{ steps.resolve.outputs.enable_susfs }}
+      enable_kpm: ${{ steps.resolve.outputs.enable_kpm }}
+      enable_zram: ${{ steps.resolve.outputs.enable_zram }}
+    steps:
+      - name: Resolve latest LOS 24.0 pdx234 kernel commit & boot header
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          IN_KSU_VARIANT: ${{ github.event.inputs.ksu_variant }}
+          IN_ENABLE_SUSFS: ${{ github.event.inputs.enable_susfs }}
+          IN_ENABLE_KPM: ${{ github.event.inputs.enable_kpm }}
+          IN_ENABLE_ZRAM: ${{ github.event.inputs.enable_zram }}
+          IN_RELEASE_VERSION: ${{ github.event.inputs.release_version }}
+          IN_KERNEL_REF: ${{ github.event.inputs.kernel_ref }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          python3 - << 'PYEOF'
+          import json, os, struct, subprocess, urllib.request, xml.etree.ElementTree as ET
+
+          def fetch_bytes(url, headers=None, timeout=25):
+              hdrs = {"User-Agent": "pdx234-kernel-builder/1.0"}
+              if headers:
+                  hdrs.update(headers)
+              req = urllib.request.Request(url, headers=hdrs)
+              with urllib.request.urlopen(req, timeout=timeout) as r:
+                  return r.read()
+
+          event_name = os.environ.get("EVENT_NAME", "workflow_dispatch")
+          ksu_variant = os.environ.get("IN_KSU_VARIANT") or "ReSukiSU"
+          build_slug = "resukisu" if ksu_variant == "ReSukiSU" else "sukisu"
+          enable_susfs = (os.environ.get("IN_ENABLE_SUSFS") or "true").lower()
+          enable_kpm = (os.environ.get("IN_ENABLE_KPM") or "false").lower()
+          enable_zram = (os.environ.get("IN_ENABLE_ZRAM") or "true").lower()
+          in_rel = (os.environ.get("IN_RELEASE_VERSION") or "auto").strip()
+          in_kref = (os.environ.get("IN_KERNEL_REF") or "auto").strip()
+
+          # 1. Query official LineageOS API for latest pdx234 24.0 build
+          los_date = "latest"
+          kernel_commit = ""
+          boot_os_raw = (17 << 25) | (0 << 18) | (0 << 11) | ((2026 - 2000) << 4) | 12
+          boot_os_label = "Android 17.0.0 / 2026-12"
+
+          try:
+              builds = json.loads(fetch_bytes("https://download.lineageos.org/api/v2/devices/pdx234/builds").decode("utf-8"))
+              los24 = [b for b in builds if str(b.get("version", "")).startswith("24.")]
+              latest = los24[0] if los24 else builds[0]
+              los_date = str(latest.get("date", "")).replace("-", "") or "latest"
+              files = {f["filename"]: f["url"] for f in latest.get("files", [])}
+
+              if "build-manifest.xml" in files:
+                  xml_raw = fetch_bytes(files["build-manifest.xml"]).decode("utf-8", errors="replace")
+                  root = ET.fromstring(xml_raw)
+                  for p in root.findall("project"):
+                      if p.attrib.get("name") == "LineageOS/android_kernel_sony_sm8550":
+                          kernel_commit = p.attrib.get("revision", "").strip()
+                          break
+
+              if "boot.img" in files:
+                  hdr = fetch_bytes(files["boot.img"], headers={"Range": "bytes=0-63"})
+                  if len(hdr) >= 44 and hdr[:8] == b"ANDROID!":
+                      _, _, _, os_ver, _ = struct.unpack_from("<8sIIII", hdr, 0)
+                      a = (os_ver >> 25) & 0x7f
+                      b = (os_ver >> 18) & 0x7f
+                      c = (os_ver >> 11) & 0x7f
+                      y = ((os_ver >> 4) & 0x7f) + 2000
+                      m = os_ver & 0x0f
+                      boot_os_raw = os_ver
+                      boot_os_label = f"Android {a}.{b}.{c} / {y}-{m:02d}"
+          except Exception as e:
+              print(f"Warning: LineageOS API query fallback ({e})")
+
+          if in_kref and in_kref.lower() != "auto":
+              kernel_commit = in_kref
+
+          if not kernel_commit:
+              # Fallback to lineage-24.0 HEAD via git ls-remote
+              out = subprocess.check_output(
+                  ["git", "ls-remote", "https://github.com/LineageOS/android_kernel_sony_sm8550.git", "refs/heads/lineage-24.0"],
+                  text=True,
+              ).strip()
+              kernel_commit = out.split()[0]
+
+          kernel_short = kernel_commit[:8]
+          if in_rel and in_rel.lower() != "auto":
+              release_tag = f"los24-pdx234-{in_rel}"
+          else:
+              release_tag = f"los24-pdx234-{los_date}-{kernel_short}"
+
+          # 2. On scheduled runs, skip build if we already released this exact kernel commit + boot header
+          should_build = "true"
+          if event_name == "schedule":
+              try:
+                  repo = os.environ["REPO_NAME"]
+                  rel_json = subprocess.check_output(
+                      ["gh", "api", f"repos/{repo}/releases?per_page=20"],
+                      text=True,
+                  )
+                  releases = json.loads(rel_json)
+                  marker_commit = kernel_commit
+                  marker_os = f"0x{boot_os_raw:08x}"
+                  for r in releases:
+                      body = r.get("body") or ""
+                      tag = r.get("tag_name") or ""
+                      if marker_commit in body and (marker_os in body or boot_os_label in body):
+                          print(f"Already built commit {kernel_commit} ({boot_os_label}) in release {tag}; skipping scheduled build.")
+                          should_build = "false"
+                          break
+              except Exception as e:
+                  print(f"Warning: could not check existing releases ({e}); proceeding with build.")
+
+          print(f"Event={event_name} | ShouldBuild={should_build} | LOS={los_date} | Kernel={kernel_commit} | Header={boot_os_label} (0x{boot_os_raw:08x}) | Tag={release_tag}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out_f:
+              for k, v in [
+                  ("should_build", should_build),
+                  ("kernel_commit", kernel_commit),
+                  ("kernel_short", kernel_short),
+                  ("los_date", los_date),
+                  ("boot_os_raw", f"0x{boot_os_raw:08x}"),
+                  ("boot_os_label", boot_os_label),
+                  ("release_tag", release_tag),
+                  ("ksu_variant", ksu_variant),
+                  ("build_slug", build_slug),
+                  ("enable_susfs", enable_susfs),
+                  ("enable_kpm", enable_kpm),
+                  ("enable_zram", enable_zram),
+              ]:
+                  out_f.write(f"{k}={v}\n")
+          PYEOF
+
   build:
     name: Build pdx234 (LineageOS 24.0)
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
     permissions:
       contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
       DEVICE: pdx234
-      BUILD_SLUG: ${{ github.event.inputs.ksu_variant == 'ReSukiSU' && 'resukisu' || 'sukisu' }}
+      KSU_VARIANT: ${{ needs.check.outputs.ksu_variant }}
+      BUILD_SLUG: ${{ needs.check.outputs.build_slug }}
+      ENABLE_SUSFS: ${{ needs.check.outputs.enable_susfs }}
+      ENABLE_KPM: ${{ needs.check.outputs.enable_kpm }}
+      ENABLE_ZRAM: ${{ needs.check.outputs.enable_zram }}
+      LOS_DATE: ${{ needs.check.outputs.los_date }}
+      BOOT_OS_RAW: ${{ needs.check.outputs.boot_os_raw }}
+      BOOT_OS_LABEL: ${{ needs.check.outputs.boot_os_label }}
+      RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
     steps:
       - name: Maximize Build Space
         uses: AdityaGarg8/remove-unwanted-software@v5
@@ -99,7 +265,8 @@ jobs:
         run: |
           echo "=== Build Process Log ===" > error-log-pdx234.txt
           echo "Build started: $(date -u)" >> error-log-pdx234.txt
-          echo "Device: pdx234 | Branch: ${{ env.KERNEL_BRANCH }}" >> error-log-pdx234.txt
+          echo "Device: pdx234 | Branch: ${{ env.KERNEL_BRANCH }} | LOS Build: ${{ env.LOS_DATE }}" >> error-log-pdx234.txt
+          echo "Target Kernel Ref: ${{ needs.check.outputs.kernel_commit }}" >> error-log-pdx234.txt
           echo "" >> error-log-pdx234.txt
 
       - name: Checkout build configs
@@ -111,7 +278,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: LineageOS/android_kernel_sony_sm8550
-          ref: ${{ env.KERNEL_BRANCH }}
+          ref: ${{ needs.check.outputs.kernel_commit }}
           path: kernel
           fetch-depth: 1
 
@@ -119,8 +286,10 @@ jobs:
         working-directory: kernel
         run: |
           KCOMMIT=$(git rev-parse HEAD)
-          echo "Kernel commit: $KCOMMIT" | tee -a ../error-log-pdx234.txt
+          KVER=$(make -s kernelversion)
+          echo "Kernel commit: $KCOMMIT (v$KVER)" | tee -a ../error-log-pdx234.txt
           echo "KERNEL_COMMIT=$KCOMMIT" >> $GITHUB_ENV
+          echo "KERNEL_FULLVER=$KVER" >> $GITHUB_ENV
           make mrproper 2>&1 | tee -a ../error-log-pdx234.txt
 
       - name: Install exact LOS 24.0 pdx234 defconfig
@@ -183,7 +352,7 @@ jobs:
           SUSFS_BRANCH="gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}"
           echo "Using SUSFS branch: $SUSFS_BRANCH" | tee -a error-log-pdx234.txt
 
-          if [ "${{ github.event.inputs.ksu_variant }}" == "SukiSU" ]; then
+          if [ "${{ env.KSU_VARIANT }}" == "SukiSU" ]; then
             if ! git clone --depth=1 https://github.com/ShirkNeko/susfs4ksu.git -b "$SUSFS_BRANCH" 2>&1 | tee -a error-log-pdx234.txt; then
               rm -rf susfs4ksu
               git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b "$SUSFS_BRANCH" 2>&1 | tee -a error-log-pdx234.txt
@@ -199,7 +368,7 @@ jobs:
           echo "✓ Dependencies cloned" | tee -a error-log-pdx234.txt
 
       - name: Upgrade LZ4 to 1.10.0
-        if: ${{ github.event.inputs.enable_zram == 'true' }}
+        if: ${{ env.ENABLE_ZRAM == 'true' }}
         working-directory: kernel
         run: |
           echo "--- LZ4 1.10.0 Upgrade ---" | tee -a ../error-log-pdx234.txt
@@ -217,8 +386,8 @@ jobs:
       - name: Add KernelSU variant
         working-directory: kernel
         run: |
-          echo "--- Adding ${{ github.event.inputs.ksu_variant }} ---" | tee -a ../error-log-pdx234.txt
-          if [ "${{ github.event.inputs.ksu_variant }}" == "ReSukiSU" ]; then
+          echo "--- Adding ${{ env.KSU_VARIANT }} ---" | tee -a ../error-log-pdx234.txt
+          if [ "${{ env.KSU_VARIANT }}" == "ReSukiSU" ]; then
             SETUP_URL="https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh"
             BRANCH="-s ${{ env.RESUKISU_PIN }}"
           else
@@ -240,7 +409,7 @@ jobs:
           echo 'CONFIG_LSM="landlock,lockdown,yama,loadpin,safesetid,integrity,selinux,smack,tomoyo,apparmor,bpf,baseband_guard"' >> "$CONFIG_FILE"
 
       - name: Apply SUSFS patches and audit rejects
-        if: ${{ github.event.inputs.enable_susfs == 'true' }}
+        if: ${{ env.ENABLE_SUSFS == 'true' }}
         working-directory: kernel
         run: |
           echo "--- Applying SUSFS ---" | tee -a ../error-log-pdx234.txt
@@ -313,7 +482,7 @@ jobs:
           fi
 
       - name: Apply ZRAM LZ4KD optimization
-        if: ${{ github.event.inputs.enable_zram == 'true' }}
+        if: ${{ env.ENABLE_ZRAM == 'true' }}
         working-directory: kernel
         run: |
           echo "--- ZRAM LZ4KD ---" | tee -a ../error-log-pdx234.txt
@@ -331,11 +500,11 @@ jobs:
           DEFCONFIG="arch/arm64/configs/pdx234_defconfig"
           {
             echo "CONFIG_KSU=y"
-            if [ "${{ github.event.inputs.enable_kpm }}" == "true" ]; then
+            if [ "${{ env.ENABLE_KPM }}" == "true" ]; then
               echo "CONFIG_KPM=y"
             fi
             echo "CONFIG_KSU_SUSFS_SUS_SU=n"
-            if [ "${{ github.event.inputs.enable_susfs }}" == "true" ]; then
+            if [ "${{ env.ENABLE_SUSFS }}" == "true" ]; then
               echo "CONFIG_KSU_SUSFS=y"
               echo "CONFIG_KSU_SUSFS_SUS_PATH=y"
               echo "CONFIG_KSU_SUSFS_SUS_MOUNT=y"
@@ -351,7 +520,7 @@ jobs:
               echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
               echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y"
             fi
-            if [ "${{ github.event.inputs.enable_zram }}" == "true" ]; then
+            if [ "${{ env.ENABLE_ZRAM }}" == "true" ]; then
               echo "CONFIG_ZSMALLOC=y"
               echo "CONFIG_ZRAM=y"
               echo "CONFIG_CRYPTO_LZ4HC=y"
@@ -377,14 +546,14 @@ jobs:
           } >> "$DEFCONFIG"
 
           FEATURES="${{ env.KERNEL_LOCALVERSION }}"
-          [ "${{ github.event.inputs.enable_susfs }}" == "true" ] && FEATURES="${FEATURES}-SUSFS"
-          [ "${{ github.event.inputs.enable_kpm }}" == "true" ] && FEATURES="${FEATURES}-KPM"
+          [ "${{ env.ENABLE_SUSFS }}" == "true" ] && FEATURES="${FEATURES}-SUSFS"
+          [ "${{ env.ENABLE_KPM }}" == "true" ] && FEATURES="${FEATURES}-KPM"
           sed -i 's/CONFIG_LOCALVERSION_AUTO=y/CONFIG_LOCALVERSION_AUTO=n/' "$DEFCONFIG"
           sed -i "s|CONFIG_LOCALVERSION=\".*\"|CONFIG_LOCALVERSION=\"-${FEATURES}\"|" "$DEFCONFIG"
           sed -i "s/printf '%s' -dirty/:/" scripts/setlocalversion
           echo "✓ Kernel localversion: -${FEATURES}" | tee -a ../error-log-pdx234.txt
 
-      - name: Configure git & ccache & tmpfs
+      - name: Configure git & ccache
         run: |
           cd kernel
           git config --global user.email "builder@users.noreply.github.com"
@@ -432,7 +601,7 @@ jobs:
           ls -lh out/arch/arm64/boot/Image | tee -a ../error-log-pdx234.txt
 
       - name: Apply KPM patch
-        if: ${{ github.event.inputs.enable_kpm == 'true' }}
+        if: ${{ env.ENABLE_KPM == 'true' }}
         run: |
           cd kernel/out/arch/arm64/boot/
           if [ -f "$GITHUB_WORKSPACE/SukiSU_patch/kpm/patch_linux" ]; then
@@ -464,38 +633,38 @@ jobs:
           cp "$IMG" AnyKernel3-pdx234/Image
           (cd AnyKernel3-pdx234 && zip -r9 -q "../AnyKernel3-pdx234-los24-${{ env.BUILD_SLUG }}-susfs.zip" * -x .git .github README.md '*placeholder')
 
-          # 2. Package ready-to-flash Boot Header v4 boot.img (matches LOS 24.0 2026-11-22 header)
+          # 2. Package ready-to-flash Boot Header v4 boot.img (auto-matched to latest official LOS 24.0 boot.img header)
           python3 - << 'PYEOF'
           import os, struct
           img = open("Image-pdx234", "rb").read()
           page = 4096
           header_size = 1584
           header_ver = 4
-          # os=17.0.0 -> (17<<14)|(0<<7)|0 = 278528; patch=2026-11 -> ((2026-2000)<<4)|11 = 427
-          os_version = (17 << 25) | (0 << 18) | (0 << 11) | ((2026 - 2000) << 4) | 11
+          os_version = int(os.environ.get("BOOT_OS_RAW", "0x220001ac"), 0)
           hdr = bytearray(page)
           struct.pack_into("<8sIIII", hdr, 0, b"ANDROID!", len(img), 0, os_version, header_size)
           struct.pack_into("<I", hdr, 40, header_ver)
-          # cmdline at offset 44 (1536 bytes zeroed), signature_size at 1580 = 0
           pad_len = (page - (len(img) % page)) % page
           out_path = f"boot-pdx234-los24-{os.environ['BUILD_SLUG']}-susfs.img"
           with open(out_path, "wb") as f:
               f.write(hdr)
               f.write(img)
               f.write(b"\x00" * pad_len)
-          print(f"Built {out_path}: {os.path.getsize(out_path)} bytes (kernel={len(img)})")
+          print(f"Built {out_path}: {os.path.getsize(out_path)} bytes (kernel={len(img)}, os_version=0x{os_version:08x})")
           PYEOF
 
           # 3. Save build summary
           {
             echo "=== Build Summary ==="
             echo "Device: pdx234 (Sony Xperia 1 V)"
-            echo "ROM Base: LineageOS 24.0 (Android 17)"
+            echo "ROM Base: LineageOS 24.0 (${{ env.LOS_DATE }}, ${{ env.BOOT_OS_LABEL }})"
+            echo "Kernel Version: ${{ env.KERNEL_FULLVER }}"
             echo "Kernel Commit: ${{ env.KERNEL_COMMIT }}"
-            echo "KSU Variant: ${{ github.event.inputs.ksu_variant }}"
-            echo "SUSFS: ${{ github.event.inputs.enable_susfs }} (pin ${{ env.SUSFS_RESUKISU_PIN }})"
-            echo "KPM: ${{ github.event.inputs.enable_kpm }}"
-            echo "ZRAM/LZ4KD: ${{ github.event.inputs.enable_zram }}"
+            echo "Boot Header os_version: ${{ env.BOOT_OS_RAW }}"
+            echo "KSU Variant: ${{ env.KSU_VARIANT }}"
+            echo "SUSFS: ${{ env.ENABLE_SUSFS }} (pin ${{ env.SUSFS_RESUKISU_PIN }})"
+            echo "KPM: ${{ env.ENABLE_KPM }}"
+            echo "ZRAM/LZ4KD: ${{ env.ENABLE_ZRAM }}"
             echo "Clang: ${{ env.AOSP_TOOLCHAIN_BRANCH }}-${{ env.AOSP_CLANG_VERSION }}"
             echo "Build Date: $(date -u)"
             echo ""
@@ -513,12 +682,11 @@ jobs:
           cp build-info-pdx234.txt release-assets/
 
           # Fetch matching Manager APK(s)
-          if [ "${{ github.event.inputs.ksu_variant }}" == "ReSukiSU" ]; then
-            # Exact v4.1.0 APKs matching RESUKISU_PIN (normal + spoofed)
+          if [ "${{ env.KSU_VARIANT }}" == "ReSukiSU" ]; then
             curl -fLSs --retry 5 --retry-delay 5 -o release-assets/ReSukiSU_v4.1.0-spoofed_34943-arm64-v8a-release.apk \
-              "https://github.com/spacealtctrl/a16_sony_sm8550_SukiSU_SUSFS/releases/download/multi-device-v2.1.0-r4/ReSukiSU_v4.1.0-spoofed_34943-arm64-v8a-release.apk"
+              "https://github.com/spacealtctrl/a16_sony_sm8550_SukiSU_SUSFS/releases/download/multi-device-v2.1.0-r4/ReSukiSU_v4.1.0-spoofed_34943-arm64-v8a-release.apk" || true
             curl -fLSs --retry 5 --retry-delay 5 -o release-assets/ReSukiSU_v4.1.0_34943-arm64-v8a-release.apk \
-              "https://github.com/spacealtctrl/a16_sony_sm8550_SukiSU_SUSFS/releases/download/multi-device-v2.1.0-r4/ReSukiSU_v4.1.0_34943-arm64-v8a-release.apk"
+              "https://github.com/spacealtctrl/a16_sony_sm8550_SukiSU_SUSFS/releases/download/multi-device-v2.1.0-r4/ReSukiSU_v4.1.0_34943-arm64-v8a-release.apk" || true
           else
             RUN_IDS=$(gh api "repos/SukiSU-Ultra/SukiSU-Ultra/actions/workflows/build-manager.yml/runs?status=success&per_page=5" -q '.workflow_runs[].id' 2>/dev/null || true)
             for RUN_ID in $RUN_IDS; do
@@ -537,21 +705,27 @@ jobs:
           if [ -n "$SUSFS_INFO" ]; then
             SUSFS_NAME="${SUSFS_INFO%%|*}"
             SUSFS_URL="${SUSFS_INFO#*|}"
-            curl -fLSs --retry 5 --retry-delay 5 -o "release-assets/$SUSFS_NAME" "$SUSFS_URL"
+            curl -fLSs --retry 5 --retry-delay 5 -o "release-assets/$SUSFS_NAME" "$SUSFS_URL" || true
           else
             curl -fLSs --retry 5 --retry-delay 5 -o "release-assets/ksu_module_susfs_1.5.2+.zip" \
-              "https://github.com/sidex15/susfs4ksu-module/releases/download/v1.5.2%2B_R28/ksu_module_susfs_1.5.2%2B.zip"
+              "https://github.com/sidex15/susfs4ksu-module/releases/download/v1.5.2%2B_R28/ksu_module_susfs_1.5.2%2B.zip" || true
           fi
 
           (cd release-assets && sha256sum * > SHA256SUMS.txt)
           ls -lh release-assets/
 
-          TAG="los24-pdx234-${{ github.event.inputs.release_version }}"
+          TAG="${{ env.RELEASE_TAG }}"
+          cat > release-notes.md <<EOF
+          Built on LineageOS 24.0 (${{ env.LOS_DATE }}, kernel \`${{ env.KERNEL_FULLVER }}\`, commit \`${{ env.KERNEL_COMMIT }}\`).
+          - Variant: ${{ env.KSU_VARIANT }} | SUSFS: ${{ env.ENABLE_SUSFS }} | KPM: ${{ env.ENABLE_KPM }} | ZRAM/LZ4KD: ${{ env.ENABLE_ZRAM }} | Baseband-guard | BBR
+          - Boot Header v4: ${{ env.BOOT_OS_LABEL }} (\`${{ env.BOOT_OS_RAW }}\`)
+          - Includes both AnyKernel3 zip and ready-to-flash \`boot.img\`.
+          EOF
           gh release delete "$TAG" --repo "${{ github.repository }}" --yes 2>/dev/null || true
           gh release create "$TAG" \
             --repo "${{ github.repository }}" \
-            --title "Xperia 1 V (pdx234) LOS 24.0 Kernel: ${{ github.event.inputs.ksu_variant }} + SUSFS" \
-            --notes "Built on LineageOS 24.0 (${{ env.KERNEL_COMMIT }}) with ${{ github.event.inputs.ksu_variant }}, SUSFS, KPM, Baseband-guard, LZ4KD, BBR. Includes both AnyKernel3 zip and ready-to-flash boot.img (v4 header, Android 17 / 2026-11)." \
+            --title "Xperia 1 V (pdx234) LOS 24.0 (${{ env.LOS_DATE }}) Kernel v${{ env.KERNEL_FULLVER }}: ${{ env.KSU_VARIANT }} + SUSFS" \
+            --notes-file release-notes.md \
             --target "${{ github.sha }}" \
             release-assets/*
 
