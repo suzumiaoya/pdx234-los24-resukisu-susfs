@@ -550,8 +550,13 @@ jobs:
           [ "${{ env.ENABLE_KPM }}" == "true" ] && FEATURES="${FEATURES}-KPM"
           sed -i 's/CONFIG_LOCALVERSION_AUTO=y/CONFIG_LOCALVERSION_AUTO=n/' "$DEFCONFIG"
           sed -i "s|CONFIG_LOCALVERSION=\".*\"|CONFIG_LOCALVERSION=\"-${FEATURES}\"|" "$DEFCONFIG"
+          # Use ThinLTO instead of Full LTO so GitHub Actions 16GB runners never OOM/starve during LTO vmlinux.o
+          # (keeps CONFIG_CFI_CLANG=y, CONFIG_MODVERSIONS=y, and vendor_dlkm module ABI 100% intact)
+          sed -i 's/^CONFIG_LTO_CLANG_FULL=y/# CONFIG_LTO_CLANG_FULL is not set/' "$DEFCONFIG"
+          sed -i 's/^# CONFIG_LTO_CLANG_THIN is not set/CONFIG_LTO_CLANG_THIN=y/' "$DEFCONFIG"
+          grep -q '^CONFIG_LTO_CLANG_THIN=y' "$DEFCONFIG" || echo 'CONFIG_LTO_CLANG_THIN=y' >> "$DEFCONFIG"
           sed -i "s/printf '%s' -dirty/:/" scripts/setlocalversion
-          echo "✓ Kernel localversion: -${FEATURES}" | tee -a ../error-log-pdx234.txt
+          echo "✓ Kernel localversion: -${FEATURES} (ThinLTO)" | tee -a ../error-log-pdx234.txt
 
       - name: Configure git & ccache
         run: |
@@ -591,11 +596,21 @@ jobs:
           export BTF_DEBUG_INFO=y
           make ${{ env.MAKE_ARGS }} pdx234_defconfig 2>&1 | tee build.log
           make ${{ env.MAKE_ARGS }} prepare 2>&1 | tee -a build.log
-          if ! make ${{ env.MAKE_ARGS }} all 2>&1 | tee -a build.log; then
+          # Periodic memory heartbeat so runner/logs remain responsive during LTO linking
+          (
+            while sleep 60; do
+              echo "[heartbeat $(date -u +%H:%M:%S)] $(free -h | awk '/Mem:/{printf "RAM %s/%s (avail %s)", $3, $2, $7}') | $(free -h | awk '/Swap:/{printf "Swap %s/%s", $3, $2}')"
+            done
+          ) &
+          HB_PID=$!
+          trap 'kill $HB_PID 2>/dev/null || true' EXIT
+          if ! nice -n 10 make ${{ env.MAKE_ARGS }} Image 2>&1 | tee -a build.log; then
+            kill $HB_PID 2>/dev/null || true
             echo "✗ KERNEL BUILD FAILED! Last 120 lines:" | tee -a ../error-log-pdx234.txt
             tail -120 build.log | tee -a ../error-log-pdx234.txt
             exit 1
           fi
+          kill $HB_PID 2>/dev/null || true
           test -f out/arch/arm64/boot/Image
           echo "✓ Kernel Image built:" | tee -a ../error-log-pdx234.txt
           ls -lh out/arch/arm64/boot/Image | tee -a ../error-log-pdx234.txt
